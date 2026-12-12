@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=siliconed_native_mask
+X-Python-2-Compatible=false
+Name=Siliconed B Native Mask
+Comment=Independent experimental native Z-Image masking bridge

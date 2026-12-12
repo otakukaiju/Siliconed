@@ -15,6 +15,15 @@ from PyQt5.QtWidgets import (
 GROUP = "siliconed_native_mask"
 
 
+class RenderWaitDialog(QDialog):
+    # Prevent Esc/close from destroying the process while the local engine is still rendering.
+    def reject(self):
+        pass
+
+    def closeEvent(self, event):
+        event.ignore()
+
+
 class NativeMaskExtension(Extension):
     def __init__(self, parent):
         super().__init__(parent)
@@ -184,7 +193,7 @@ class NativeMaskExtension(Extension):
     @staticmethod
     def run_cli(parent, cli, arguments):
         # A modal wait protects the captured canvas; QProcess uses argument arrays, never a shell.
-        dialog = QDialog(parent)
+        dialog = RenderWaitDialog(parent)
         dialog.setWindowTitle("Siliconed B — Rendering")
         dialog.setWindowModality(Qt.ApplicationModal)
         dialog.setWindowFlag(Qt.WindowCloseButtonHint, False)
@@ -210,7 +219,6 @@ class NativeMaskExtension(Extension):
         process.finished.connect(finished)
         # Start only after the modal event loop begins. Disable Esc closing while the job runs.
         from PyQt5.QtCore import QTimer
-        dialog.reject = lambda: None
         QTimer.singleShot(0, process.start)
         dialog.exec_()
         if result["error"]:

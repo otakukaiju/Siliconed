@@ -181,6 +181,7 @@ extension RemoteControl {
             throw Refusal("prompt", p.title, help: p.suggestion)
         }
 
+        let hasExplicitFormat = d.format != nil
         let start = try startRequest(&d, startsFromImage: model.chain.acceptsStartImage,
                                      edits: model.chain.denoising.maxReferences > 0, name: card?.name ?? model.name,
                                      formats: card?.formats ?? ModelCard.recommendedFormats, cwd: cwd)
@@ -217,10 +218,23 @@ extension RemoteControl {
             }
         }
 
+        if d.mask != nil, !hasExplicitFormat, let start { d.format = (start.width, start.height) }
         let (width, height) = d.format ?? defaultFormat(model.identifier, card: card)
         do { try Format.check(width: width, height: height, family: model.card.family) } catch {
             let p = Problem(error)
             throw Refusal("format", p.title, help: p.suggestion)
+        }
+        var inpaintMask: ImageRGB?
+        if let raw = d.mask {
+            guard model.card.family == .zImage, let start, start.width == width, start.height == height,
+                  width <= 2048, height <= 2048, alternatives.count == 1 else {
+                throw Refusal("mask", "native masking supports Z-Image, one prompt, and equal image/output sizes up to 2048 per side")
+            }
+            let url = URL(fileURLWithPath: absolute(raw, cwd))
+            guard url.pathExtension.lowercased() == "png" else { throw Refusal("mask", "mask must be an opaque grayscale PNG") }
+            let mask = try ImageRGB(contentsOf: url, maxSide: 2049)
+            _ = try NativeInpaintMask(mask, width: width, height: height)
+            inpaintMask = mask
         }
         try checkLoRAs(d)
         let stack = try d.loras.map { entry -> LoRASlot in
@@ -296,6 +310,7 @@ extension RemoteControl {
                           references: used, previews: d.previews ?? app.previews,
                           defaultSteps: defaultSteps, plan: plan)
             job.start = start
+            job.inpaintMask = inpaintMask
             job.end = end
             return job
         }

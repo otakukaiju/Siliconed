@@ -145,6 +145,7 @@ package struct RenderOrder: Codable, Sendable, Equatable {
     package var image: WorkerImage?
     package var lastImage: WorkerImage?
     package var references: [WorkerImage]
+    package var inpaintMask: WorkerImage? = nil
     package var cells: [Request.Cell]
     package var model: String
     package var library: WorkerLibrary
@@ -176,6 +177,7 @@ package struct RenderOrder: Codable, Sendable, Equatable {
                                 keeping: keeping?.path, trace: trace)
         var o = order
         o.workaround = request.workaround
+        o.inpaintMask = request.inpaintMask.map(carried)
         return (o, blobs)
     }
 
@@ -191,6 +193,7 @@ package struct RenderOrder: Codable, Sendable, Equatable {
         var r = Request(prompt, width: width, height: height, seed: seed, steps: steps, loras: loras,
                         image: try image.map(read), strength: strength, previews: previews)
         r.lastImage = try lastImage.map(read)
+        r.inpaintMask = try inpaintMask.map(read)
         r.references = try references.map(read)
         r.solver = solver
         r.variations = variations
@@ -201,7 +204,7 @@ package struct RenderOrder: Codable, Sendable, Equatable {
     }
 
     /// The blobs it names.
-    package var blobs: [UInt32] { [image, lastImage].compactMap { $0?.blob } + references.map(\.blob) }
+    package var blobs: [UInt32] { [image, lastImage].compactMap { $0?.blob } + references.map(\.blob) + [inpaintMask].compactMap { $0?.blob } }
 }
 
 /// **A gesture of the Prompt Lab's writer**, asked of the worker. Describe's image goes as the file's bytes, read

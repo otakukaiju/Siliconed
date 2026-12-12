@@ -77,6 +77,8 @@ extension RemoteControlHelp {
                               nearest the image's proportions; any format is accepted, the image
                               then filled and its centre kept. The rack takes the image, as
                               « start-image » does (help start-image).
+          --mask PNG          experimental local Z-Image native inpainting; opaque grayscale,
+                              exact source/output size, black preserves, white edits; Euler only.
           --strength S        with --image: how far the render moves away from it — diffusers'
                               strength, 0.65 or 65%, above 0 and at most 1 (1 ignores the image).
                               Default: the model's. Jobs and images say "strength" and "start_image".

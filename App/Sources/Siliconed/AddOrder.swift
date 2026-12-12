@@ -34,6 +34,7 @@ package struct AddOrder {
     /// `--image IMAGE|i7`: the starting image of an img2img (a model with "start_image": true); `--strength`: its strength,
     /// diffusers' (the family's, `StartImage.defaultStrength`, when left out).
     package var image: String?
+    package var mask: String?
     package var strength: Double?
     /// `--last-image IMAGE|i7`: the last frame a video ends on (a model with "last_image": true), beside `--image` or alone.
     package var lastImage: String?
@@ -76,7 +77,7 @@ package struct AddOrder {
 
     /// The flags of `add` and `grid`, by kind: those that take a value, and the switches.
     package static let valued: Set<String> = ["--model", "--steps", "--solver", "--batch", "--x", "--y", "--lora", "--ref",
-                                              "--out", "--image", "--strength", "--last-image", "--video-format"]
+                                              "--out", "--image", "--mask", "--strength", "--last-image", "--video-format"]
     package static let switches: Set<String> = ["--preview", "--no-preview", "--wait", "--no-sheet", "--workaround"]
 
     /// `--batch`'s range: the rack's « Seeds » stepper's.
@@ -135,6 +136,7 @@ package struct AddOrder {
         if flags.has("--no-sheet") { d.sheet = false }
         if flags.has("--workaround") { d.workaround = true }
         d.image = flags.value("--image")
+        d.mask = flags.value("--mask")
         d.lastImage = flags.value("--last-image")
         if let v = flags.value("--strength") {
             guard let s = StartImage.strength(v) else { throw .badValue(.strength, v) }

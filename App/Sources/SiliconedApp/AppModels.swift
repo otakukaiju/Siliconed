@@ -206,6 +206,8 @@ struct Job: Identifiable {
     let references: [ReferenceImage]
     /// **The image it starts from** (img2img): re-noised to `settings.strength`, then denoised. `nil`: from noise.
     var start: ReferenceImage? = nil
+    /// An immutable mask decoded at queue time (native inpainting, local CLI only).
+    var inpaintMask: ImageRGB? = nil
     /// **The image a video ends on** (`Request.lastImage`): held as its last frame. `nil`: none.
     var end: ReferenceImage? = nil
     let previews: Bool
@@ -240,7 +242,7 @@ struct Job: Identifiable {
     func rendersAs(_ other: Job) -> Bool {
         var mine = settings
         (mine.solver, mine.strength) = (other.settings.solver, other.settings.strength)
-        return seeds.count == 1 && other.seeds.count == 1 && mine == other.settings
+        return inpaintMask == nil && other.inpaintMask == nil && seeds.count == 1 && other.seeds.count == 1 && mine == other.settings
             && references.map(\.id) == other.references.map(\.id) && start?.id == other.start?.id
             && previews == other.previews && defaultSteps == other.defaultSteps
     }

@@ -10,6 +10,12 @@ import SilicontrolHelp
 extension RemoteControl {
     /// The flags of one command that the other does not take.
     func checkUsage(_ d: AddOrder, grid: Bool) throws {
+        if d.mask != nil {
+            guard !grid, app.mirror == nil, d.image != nil, d.references.isEmpty, d.lastImage == nil,
+                  d.solver == .euler, d.batch == 1 else {
+                throw Refusal("mask", "--mask requires local add, --image, Euler, batch 1 and no references or last image")
+            }
+        }
         if !grid, d.x != nil || d.y != nil || !d.sheet {
             throw Refusal("usage", String(localized: "--x, --y and --no-sheet belong to “silicontrol grid”"), help: "silicontrol help grid")
         }

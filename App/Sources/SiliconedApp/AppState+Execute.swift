@@ -24,12 +24,19 @@ extension AppState {
             let (start, end) = try await Task.detached(priority: .userInitiated) {
                 (try startSource?.imageRGB(), try endSource?.imageRGB())
             }.value
+            if let mask = job.inpaintMask {
+                guard let start, start.width == settings.format.width, start.height == settings.format.height else {
+                    throw EngineError.internalFailure(component: "inpaint", detail: "starting image size changed after queueing")
+                }
+                _ = try NativeInpaintMask(mask, original: start, width: settings.format.width, height: settings.format.height)
+            }
             var request = Request(settings.modelPrompt ?? settings.prompt, width: settings.format.width,
                                   height: settings.format.height, seed: job.seeds[0],
                                   steps: job.requestedSteps,
                                   loras: loraEntries, image: start, strength: settings.strength ?? Strength.defaultValue,
                                   previews: job.previews)
             request.lastImage = end
+            request.inpaintMask = job.inpaintMask
             request.references = references
             request.solver = settings.solver
             request.videoFormat = settings.videoFormat

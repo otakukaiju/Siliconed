@@ -53,6 +53,8 @@ package struct Request: Sendable, Equatable {
     /// full-size photo (48 Mpx would weigh 576 MB of floats for the whole render). `nil`: txt2img
     /// — one way of doing things, not two APIs.
     package var image: ImageRGB? { didSet { fit() } }
+    /// Experimental Z-Image native inpainting. White edits, black preserves; no implicit resizing.
+    package var inpaintMask: ImageRGB? = nil
     /// **The last frame a video ends on** (`last_image` of MiniMax H3's fl2va): held at the end as `image` is at the
     /// start, by a model that holds its frames (`DenoisingModule.holdsStartImage`), refused by any other. Filled and
     /// centre-cropped to the format at once, as `image`. With `image`, the video goes from one to the other; alone, it ends

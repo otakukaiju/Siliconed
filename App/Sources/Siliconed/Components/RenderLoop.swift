@@ -234,6 +234,14 @@ package enum RenderLoop {
         let chain = model.chain, denoising = chain.denoising
         let space = denoising.space
         let (height, width, steps) = (admitted[0].height, admitted[0].width, admitted[0].steps)
+        let mask: NativeInpaintMask? = try request.inpaintMask.map { image in
+            guard model.card.family == .zImage, let original = request.image,
+                  cells.allSatisfy({ $0.solver == .euler }) else {
+                throw EngineError.internalFailure(component: "inpaint", detail: "native masking requires Z-Image img2img and Euler")
+            }
+            return try NativeInpaintMask(image, original: original, width: request.width, height: request.height)
+        }
+        let latentMask = try mask?.latentWeights(width: width, height: height)
         let totalStart = Date()
         // A decoding taken again (`keeping`): the latents its DiT left, decoded alone.
         if let kept = keeping.flatMap(KeptLatents.read) {
@@ -363,6 +371,11 @@ package enum RenderLoop {
                         for (at, walk) in walks { walk.step(latent: x.baseAddress! + at, derivative: m.baseAddress! + at) }
                     }
                 }
+                // Re-noise the preserved region with the same seed at the NEXT sigma.
+                if let latentMask, let origin {
+                    try NativeInpaintMask.restore(&latent, origin: origin.values, noise: noise,
+                                                  weights: latentMask, sigma: schedule[step + 1])
+                }
                 done += 1
                 emit(.step(image: n, index: done, total: plan.evaluations, sigma: schedule[step],
                            seconds: Date().timeIntervalSince(stepStart), latentGridHeight: height, latentGridWidth: width))
@@ -432,7 +445,8 @@ package enum RenderLoop {
     static func held(values: Int, request: Request, cells: [Request.Cell], encodes: Bool) -> Int {
         let latents = 3 + cells.map(\.solver.history).max()! + (cells.count - 1) + (encodes ? 1 : 0)
             + (request.variations.contains { $0.effectiveStrength > 0 } ? 1 : 0)
-        return latents * values * MemoryLayout<Float>.size
+        let maskBytes = request.inpaintMask == nil ? 0 : (request.width * request.height + values) * MemoryLayout<Float>.size
+        return latents * values * MemoryLayout<Float>.size + maskBytes
     }
 
     /// **Where the worker's render keeps its latents between its DiT and its decoder** (`RenderOrder.keeping`), the
@@ -473,7 +487,11 @@ package enum RenderLoop {
                 decodingStart = Date()
             }
             let decoded = try await decoder.decoded(parts.decoderInput(image.latent), cancellation: cancellation)
-            let pixels = parts.picture(decoded.pixels)
+            var pixels = parts.picture(decoded.pixels)
+            if let mask = request.inpaintMask, let original = request.image {
+                let region = try NativeInpaintMask(mask, original: original, width: request.width, height: request.height)
+                try region.composite(&pixels, original: original.pixels)
+            }
             var t = image.timings
             t.decoding = Date().timeIntervalSince(decodingStart)
             t.total = image.elapsed + t.decoding

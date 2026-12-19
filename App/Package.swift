@@ -14,6 +14,8 @@ let package = Package(
         // The app's engine, in a process of its own (`WorkerServer`): the app's renders and writer run there, under B,
         // and the app kills it past B. Its name is stable: Core AI files its compilations by process name.
         .executable(name: "silicore-worker", targets: ["SiliconedWorker"]),
+        // Headless worker has a distinct process name and Core AI specialization cache.
+        .executable(name: "silicore-server", targets: ["SiliconedServerWorker"]),
     ],
     dependencies: [.package(name: "SiliCore", path: "../Engine")],
     targets: [
@@ -37,6 +39,7 @@ let package = Package(
         .executableTarget(name: "SiliconedCommand", dependencies: ["Verification"]),
         .executableTarget(name: "SiliconedServer", dependencies: ["Siliconed", "SilicontrolHelp", "Measurement"]),
         .executableTarget(name: "SiliconedWorker", dependencies: ["Siliconed"]),
+        .executableTarget(name: "SiliconedServerWorker", dependencies: ["Siliconed"]),
         // The fast target: pure functions and small synthetic files, no map and no golden tensor.
         .testTarget(name: "SiliconedTests", dependencies: ["Siliconed", "SilicontrolHelp", "Verification", "Measurement", "SiliCore"]),
     ]

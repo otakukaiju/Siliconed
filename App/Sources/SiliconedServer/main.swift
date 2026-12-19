@@ -30,7 +30,7 @@ func prepareDirectory(_ path: String) -> Int32 {
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments == ["--help"] || arguments == ["-h"] {
-    print("siliconed-server [--gpu-only] — foreground, local-only Z-Image Turbo server v0.1.0")
+    print("siliconed-server [--gpu-only] — foreground, local-only Z-Image Turbo server v0.1.1")
     print("Uses the installed Siliconed library and accepted licenses. Set SILICONED_ROOT to override the app's local folder.")
     print("Client: SILICONED_HEADLESS_SOCKET=\"$HOME/.siliconed-server/control.sock\" silicontrol status")
     exit(0)
@@ -63,8 +63,8 @@ if lstat(socketPath, &socketInfo) == 0 {
 guard let binaryFolder = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent() else {
     die("Cannot find server executable directory.")
 }
-let workerURL = binaryFolder.appendingPathComponent("silicore-worker")
-guard fm.isExecutableFile(atPath: workerURL.path) else { die("Build silicore-worker beside siliconed-server.") }
+let workerURL = binaryFolder.appendingPathComponent("silicore-server")
+guard fm.isExecutableFile(atPath: workerURL.path) else { die("Build silicore-server beside siliconed-server. The GUI worker is not a substitute.") }
 // Single process dedicated to this server; Core AI settings are passed with each existing WorkerCall.
 CoreAI.neuralEngine = neuralEngine
 CoreAI.debugLive = false

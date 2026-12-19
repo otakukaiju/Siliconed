@@ -21,7 +21,7 @@ def main():
     bin_dir = args.bin.expanduser().resolve()
     server = bin_dir / "siliconed-server"
     cli = bin_dir / "silicontrol"
-    for executable in [server, cli, bin_dir / "silicore-worker"]:
+    for executable in [server, cli, bin_dir / "silicore-server"]:
         if not executable.is_file() or not os.access(executable, os.X_OK):
             raise SystemExit(f"Build {executable.name} first.")
     socket = Path.home() / ".siliconed-server" / "control.sock"
@@ -72,8 +72,8 @@ def main():
                 assert call("status")[1][-1]["worker_pid"] is None
                 print("PASS: private socket, single instance, idle status, unsupported inputs, unknown job, no worker launch")
                 if args.render:
-                    def collect(job, seed):
-                        rc, rows = call("wait", job, "--out", directory, timeout=900)
+                    def collect(job, seed, size=512):
+                        rc, rows = call("wait", job, "--out", directory, timeout=1800)
                         assert rc == 0 and rows[-1]["jobs"][0]["outcome"] == "done", rows
                         image, = [row for row in rows if row.get("type") == "image"]
                         assert image["job"] == job and image["seed"] == seed, image
@@ -81,7 +81,7 @@ def main():
                         assert path.parent.resolve() == out.resolve(), path
                         with path.open("rb") as handle:
                             header = handle.read(24)
-                        assert header[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", header[16:24]) == (512,512), image
+                        assert header[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", header[16:24]) == (size,size), image
                         return path
                     rc, rows = call("add", "--model", "z-image", "--steps", "8", "--", "Red dragon at the gate", "512x512", "42")
                     assert rc == 0, rows
@@ -90,6 +90,20 @@ def main():
                     assert rc == 0, rows
                     collect(rows[-1]["job"], 43)
                     print("PASS: actual native Z-Image text-to-image and img2img, 512x512 PNG exports")
+                    # Regression: the same worker must survive a resolution change after img2img.
+                    pid = call("status")[1][-1]["worker_pid"]
+                    assert pid, "Expected a live standalone worker."
+                    comm = subprocess.check_output(["ps", "-ww", "-p", str(pid), "-o", "comm="], text=True).strip()
+                    assert Path(comm).name == "silicore-server", comm
+                    rc, rows = call("add", "--model", "z-image", "--steps", "8", "--", "Detailed fantasy castle environment", "1024x1024", "42")
+                    assert rc == 0, rows
+                    collect(rows[-1]["job"], 42, 1024)
+                    status = call("status")[1][-1]
+                    assert status["worker_pid"] == pid and status["last_job"]["outcome"] == "done", status
+                    log.flush()
+                    log.seek(0)
+                    assert "Core AI\'s first call failed" not in log.read(), "Core AI witness failed."
+                    print("PASS: isolated worker identity and 512 -> 1024 resolution change")
                     if args.cancel:
                         rc, rows = call("add", "--model", "z-image", "--steps", "8", "--batch", "2", "--", "Stormy castle", "512x512", "44")
                         assert rc == 0, rows

@@ -134,10 +134,15 @@ actor HeadlessService {
     }
 
     private func status() -> [String: Any] {
-        ["ok": true, "backend": "siliconed-server", "server_version": "0.1.0",
+        ["ok": true, "backend": "siliconed-server", "server_version": "0.1.1",
          "library": library.root.path, "worker_pid": worker.pid as Any? ?? NSNull(),
          "computing_on": NSNull(), "neural_engine": neuralEngine,
          "running": active.map { $0.runningRow() } as Any? ?? NSNull(),
+         "last_job": completed.last.map { job -> [String: Any] in
+             ["job": job.id, "outcome": job.outcome as Any? ?? NSNull(),
+              "images": job.outputs.map(\.id), "stage": job.stage as Any? ?? NSNull(),
+              "message": job.failure as Any? ?? NSNull()]
+         } as Any? ?? NSNull(),
          "queue": [String](), "waiting_for_license": [String](),
          "queue_remaining_s": 0, "remaining_complete": active == nil,
          "installing": NSNull(), "preparing": NSNull(), "compiling": false,
@@ -258,6 +263,9 @@ actor HeadlessService {
         guard var job = active, job.id == id else { return }
         job.outcome = outcome
         job.failure = message
+        if let message {
+            FileHandle.standardError.write(Data("siliconed-server: \(job.id) failed at \(job.stage ?? "preparation/admission"): \(message)\n".utf8))
+        }
         completed.append(job)
         // Bounded session-only PNG cache. A wait on an evicted ID is explicitly refused.
         if completed.count > 4 { completed.removeFirst(completed.count - 4) }

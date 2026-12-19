@@ -42,5 +42,5 @@ jobs:
         run: |
           swift build --product siliconed-server
           swift build --product silicontrol
-          swift build --product silicore-worker
+          swift build --product silicore-server
           python3 tools/headless-smoke.py "$(swift build --show-bin-path)"

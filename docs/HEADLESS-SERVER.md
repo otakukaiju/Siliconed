@@ -1,4 +1,4 @@
-# Standalone inference server — Option C, milestone 0.1.0
+# Standalone inference server — Option C, milestone 0.1.1
 
 Experimental branch: `feature/standalone-inference-server`. This is a first native server slice, **not** a release or a fully compatible replacement for the Krita Bridge. The GUI and its normal CLI behavior are unchanged unless a client explicitly opts into the headless socket.
 
@@ -8,7 +8,7 @@ Experimental branch: `feature/standalone-inference-server`. This is a first nati
 silicontrol (SILICONED_HEADLESS_SOCKET explicitly set)
     -> private Unix socket (~/.siliconed-server/control.sock)
     -> siliconed-server (foreground Swift executable, no GUI lifecycle)
-    -> EngineWorker -> silicore-worker -> Core AI / Metal / Neural Engine
+    -> EngineWorker -> silicore-server -> Core AI / Metal / Neural Engine
 ```
 
 The server uses the existing installed model store, moved-library pointer, accepted-license records, worker protocol, memory budget/fuse, model preflight and PNG encoding. No model downloads, Python oracle, app launch, remote computing, HTTP listener, updater or license auto-acceptance. The existing engine can still verify shared files and refuse/remove corrupt files as designed. Prefer the same reviewed installed weights. Quit the GUI before the first test; do not install, move or delete models while the daemon runs. This milestone does not change the GUI or worker's model management.
@@ -23,7 +23,7 @@ From the standalone branch worktree:
 cd App
 swift build -c release --product siliconed-server
 swift build -c release --product silicontrol
-swift build -c release --product silicore-worker
+swift build -c release --product silicore-server
 BIN="$(swift build -c release --show-bin-path)"
 "$BIN/siliconed-server"
 ```
@@ -53,7 +53,7 @@ Once the first render is complete, try image-to-image with the absolute path of 
 
 During a longer generation, use another terminal with the same environment and run `"$SC" status` and `"$SC" cancel tN`. Cancel is a request to the dedicated worker; the job stays active until its actual terminal event. A cancel racing with a finished render can legitimately collect a completed image. A second render is refused while the active job is draining.
 
-The first run may compile Core AI programs. To compare GPU only, stop the server and start it with `--gpu-only`. The default is GPU + Neural Engine. You may optionally set `SILICONED_MEMORY_BUDGET_GB=22` before starting it; the app's existing range is enforced. Do not simultaneously run ComfyUI or the GUI-backed Siliconed engine for this initial benchmark.
+The headless worker now has its own process name (`silicore-server`) and generated assets in `~/Library/Caches/Siliconed-server/functions`. The original `silicore-worker` is intentionally not used by this server: different binaries under the same process name can collide in Core AI’s specialization cache and report `nilError`. A new standalone worker Mach-O UUID invalidates only its own generated assets and process-specific specializations using the upstream cache helpers; the GUI cache and model weights remain untouched. The first run may compile Core AI programs. To compare GPU only, stop the server and start it with `--gpu-only`. The default is GPU + Neural Engine. You may optionally set `SILICONED_MEMORY_BUDGET_GB=22` before starting it; the app's existing range is enforced. Do not simultaneously run ComfyUI or the GUI-backed Siliconed engine for this initial benchmark.
 
 If a client is explicitly pointed at the headless socket and it is absent, the client returns `server_not_running`; it never opens Siliconed.app. Unset `SILICONED_HEADLESS_SOCKET` to restore normal GUI behavior. Do not set `SILICONED_ROOT` to the runtime socket folder: it names the original model library's local folder, not the socket.
 
@@ -61,7 +61,7 @@ If a client is explicitly pointed at the headless socket and it is absent, the c
 
 - Z-Image Turbo only; text-to-image and img2img, 512–1024 per side (multiples of 16), 4–12 steps, native batches of 1–8.
 - One active job (no server-side waiting queue); the existing bridge already has a local queue.
-- Status uses actual worker events and Engine.Progress. Pre-render compilation detail is not yet reported; fraction can remain at zero until the first render event.
+- Status uses actual worker events and Engine.Progress. Pre-render compilation detail is not yet reported; fraction can remain at zero until the first render event. `last_job` exposes the last retained terminal result (including errors), and render failures are printed in the server terminal.
 - Results are stored as PNG data for the latest four completed jobs (session-only) and only exported explicitly by `wait --out` or `add --wait --out`. Existing files are never overwritten; outputs use unique filenames. Output directories must already exist. No image history survives restart.
 - Job IDs are per daemon session. No automatic reconnect/retry across daemon restarts.
 - The `status`, `add`, `wait`, `cancel` fields deliberately follow the existing CLI for the supported subset, but the Krita v0.5.8.1 bridge has not been validated against this backend. Do not change its saved CLI path yet.
@@ -69,7 +69,7 @@ If a client is explicitly pointed at the headless socket and it is absent, the c
 - Qwen editing, larger/adaptive resolutions, LoRA support, full CLI parity, queue/reconnect/cleanup hardening and native mask integration are later milestones.
 - A same-account local client is trusted to read an image and export to an existing directory. The private socket requires same-user peers and is inaccessible to other users. No TCP port is opened.
 
-Run the smoke tool below after building. It verifies the socket and no-GUI-fallback contract without weights; `--render` additionally exercises native generation and checks the exported PNG header.
+Run the smoke tool below after building. It verifies the socket and no-GUI-fallback contract without weights; `--render` additionally exercises native generation and checks the exported PNG headers, dedicated worker identity and a 512-to-1024 resolution change after img2img.
 
 ```sh
 python3 tools/headless-smoke.py "$BIN"

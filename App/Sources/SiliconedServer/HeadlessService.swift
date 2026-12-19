@@ -1,6 +1,16 @@
 import Foundation
+import ImageIO
 import Siliconed
 import Measurement
+
+/// The worker reading thread publishes preparation events synchronously. Avoid independent
+/// Tasks that could reorder a late end event and the next start.
+private final class PreparationSnapshot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: WorkerPreparation?
+    func set(_ next: WorkerPreparation?) { lock.withLock { value = next } }
+    func get() -> WorkerPreparation? { lock.withLock { value } }
+}
 
 /// The controller owns exactly one worker render. Its actor serializes admission, cancellation and terminal state.
 /// Existing GUI model preflights, memory fuse, worker protocol and PNG encoder remain the authority.
@@ -13,11 +23,15 @@ actor HeadlessService {
     private var nextImage = 0
     private var waiters = 0
     private let neuralEngine: Bool
+    private let preparation: PreparationSnapshot
 
     init(library: Library, worker: EngineWorker, neuralEngine: Bool) {
         self.library = library
         self.worker = worker
         self.neuralEngine = neuralEngine
+        let preparation = PreparationSnapshot()
+        self.preparation = preparation
+        worker.preparing = { preparation.set($0) }
     }
 
     private struct Output {
@@ -34,6 +48,8 @@ actor HeadlessService {
 
     private struct Job {
         let id: String
+        let model: String
+        let references: Int
         let prompt: String
         let width: Int
         let height: Int
@@ -54,9 +70,9 @@ actor HeadlessService {
 
         func summary() -> [String: Any] {
             var row: [String: Any] = [
-                "job": id, "model": "z-image", "prompt": prompt, "width": width, "height": height,
+                "job": id, "model": model, "prompt": prompt, "width": width, "height": height,
                 "steps": steps, "seeds": seeds.map { NSNumber(value: $0) },
-                "edit": false, "references": 0, "loras": [String]()
+                "edit": references > 0, "references": references, "loras": [String]()
             ]
             if let source { row["start_image"] = source }
             if let strength { row["strength"] = strength }
@@ -78,7 +94,7 @@ actor HeadlessService {
             return row
         }
 
-        func runningRow() -> [String: Any] {
+        func runningRow(compiling: Bool) -> [String: Any] {
             var row = summary()
             row["stage"] = stage as Any? ?? NSNull()
             row["step"] = step
@@ -86,7 +102,7 @@ actor HeadlessService {
             row["batch_image"] = batchImage
             row["fraction"] = fraction
             row["remaining_s"] = remaining as Any? ?? NSNull()
-            row["compiling"] = false
+            row["compiling"] = compiling
             row["cancel_requested"] = cancelRequested
             return row
         }
@@ -124,7 +140,7 @@ actor HeadlessService {
                 guard args.count == 1 else { throw HeadlessFailure("usage", "cancel tN") }
                 finish(connection, try cancel(args[0]))
             default:
-                throw HeadlessFailure("unsupported_command", "Headless v0.1 supports status, add, wait and cancel only.")
+                throw HeadlessFailure("unsupported_command", "Headless v0.2 supports status, add, wait and cancel only.")
             }
         } catch let error as HeadlessFailure {
             finish(connection, Response.failure(error.code, error.description))
@@ -134,18 +150,23 @@ actor HeadlessService {
     }
 
     private func status() -> [String: Any] {
-        ["ok": true, "backend": "siliconed-server", "server_version": "0.1.1",
+        let preparing = active == nil ? nil : preparation.get()
+        return ["ok": true, "backend": "siliconed-server", "server_version": "0.2.0",
          "library": library.root.path, "worker_pid": worker.pid as Any? ?? NSNull(),
          "computing_on": NSNull(), "neural_engine": neuralEngine,
-         "running": active.map { $0.runningRow() } as Any? ?? NSNull(),
+         "running": active.map { $0.runningRow(compiling: preparing != nil) } as Any? ?? NSNull(),
          "last_job": completed.last.map { job -> [String: Any] in
-             ["job": job.id, "outcome": job.outcome as Any? ?? NSNull(),
+             ["job": job.id, "model": job.model, "outcome": job.outcome as Any? ?? NSNull(),
               "images": job.outputs.map(\.id), "stage": job.stage as Any? ?? NSNull(),
               "message": job.failure as Any? ?? NSNull()]
          } as Any? ?? NSNull(),
          "queue": [String](), "waiting_for_license": [String](),
          "queue_remaining_s": 0, "remaining_complete": active == nil,
-         "installing": NSNull(), "preparing": NSNull(), "compiling": false,
+         "installing": NSNull(),
+         "preparing": preparing.map { p -> [String: Any] in
+             ["model": p.model, "width": p.width, "height": p.height, "at": p.at, "of": p.of, "next": p.next]
+         } as Any? ?? NSNull(),
+         "compiling": preparing != nil,
          "start_image": NSNull(), "last_image": NSNull(),
          "writer": ["state": "writer_absent"],
          "beta": ["steps": false, "more_solvers": false, "negative_lora": false, "size_scales": false],
@@ -171,24 +192,37 @@ actor HeadlessService {
         return url
     }
 
+    /// Bound decoded size as well as compressed file size before reading an image.
+    /// The server (unlike its worker) is not covered by the inference memory fuse.
+    private func readImage(_ url: URL) throws -> ImageRGB {
+        let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard attributes.isRegularFile == true, let bytes = attributes.fileSize, bytes <= 64 * 1024 * 1024 else {
+            throw HeadlessFailure("image", "Use a regular image file no larger than 64 MiB.")
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let w = (info[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue,
+              let h = (info[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue,
+              (1...4096).contains(w), (1...4096).contains(h) else {
+            throw HeadlessFailure("image", "Use a readable image at most 4096 pixels on either side.")
+        }
+        return try ImageRGB(contentsOf: url)
+    }
+
     private func submit(_ spec: HeadlessOrder, cwd: String) throws -> Job {
         guard active == nil else { throw HeadlessFailure("busy", "One active native batch at a time; wait for it to finish.") }
         try library.checkReachable()
-        guard let card = ModelCard.withID("z-image") else { throw HeadlessFailure("model", "Z-Image card missing.") }
+        guard let card = ModelCard.withID(spec.order.model) else { throw HeadlessFailure("model", "Model card missing.") }
         try Preflight.check(card: card, width: spec.width, height: spec.height, licenseAccepted: library.isLicenseAccepted(card))
         if let missing = card.missing(in: library) {
-            throw HeadlessFailure("model_not_installed", "Install Z-Image Turbo in Siliconed first: \(missing)")
+            throw HeadlessFailure("model_not_installed", "Install \(card.name) in Siliconed first: \(missing)")
         }
         var input: ImageRGB?
         var source: String?
         var strength: Double?
         if let path = spec.order.image {
             let url = absolute(path, cwd: cwd)
-            let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard attributes.isRegularFile == true, let bytes = attributes.fileSize, bytes <= 64 * 1024 * 1024 else {
-                throw HeadlessFailure("image", "Use a regular image file no larger than 64 MiB.")
-            }
-            input = try ImageRGB(contentsOf: url)
+            input = try readImage(url)
             source = url.lastPathComponent
             let s = spec.order.strength ?? StartImage.defaultStrength(for: card.family)
             guard Strength.startStep(steps: spec.steps, strength: s) < spec.steps else {
@@ -197,15 +231,19 @@ actor HeadlessService {
             strength = s
         }
         let prompt = spec.order.prompt!  // checked by HeadlessOrder
-        let request = Request(prompt, width: spec.width, height: spec.height, seed: spec.seeds[0],
+        var request = Request(prompt, width: spec.width, height: spec.height, seed: spec.seeds[0],
                               steps: spec.steps, image: input, strength: strength ?? Strength.defaultValue, previews: false)
+        // Reference images preserve their aspect ratios; the native Qwen pipeline prepares them.
+        request.references = try spec.order.references.map { try readImage(absolute($0, cwd: cwd)) }
         let cells = spec.seeds.map { Request.Cell(seed: $0, strength: request.strength) }
         nextJob += 1
-        let job = Job(id: "t\(nextJob)", prompt: prompt, width: spec.width, height: spec.height, steps: spec.steps,
+        let job = Job(id: "t\(nextJob)", model: card.id, references: request.references.count,
+                      prompt: prompt, width: spec.width, height: spec.height, steps: spec.steps,
                       seeds: spec.seeds, source: source, strength: strength)
+        preparation.set(nil)
         active = job
         // Register synchronously before publishing the ID, so a concurrent cancel can find the worker call.
-        let events = worker.render(request, cells: cells, model: "z-image", library: library)
+        let events = worker.render(request, cells: cells, model: card.id, library: library)
         let id = job.id
         Task { await consume(id, events: events) }
         return job
@@ -270,6 +308,7 @@ actor HeadlessService {
         // Bounded session-only PNG cache. A wait on an evicted ID is explicitly refused.
         if completed.count > 4 { completed.removeFirst(completed.count - 4) }
         active = nil
+        preparation.set(nil)
     }
 
     private func cancel(_ id: String) throws -> [String: Any] {
@@ -302,7 +341,7 @@ actor HeadlessService {
             var row = job.imageRow(output)
             if let folder {
                 do {
-                    let name = "z-image-\(output.width)x\(output.height)-\(output.seed)-\(UUID().uuidString).png"
+                    let name = "\(job.model)-\(output.width)x\(output.height)-\(output.seed)-\(UUID().uuidString).png"
                     let file = folder.appendingPathComponent(name)
                     // Never overwrite a user's existing image on a repeated wait.
                     try output.png.write(to: file, options: .withoutOverwriting)

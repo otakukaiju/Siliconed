@@ -14,10 +14,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin", type=Path, help="swift build -c release --show-bin-path")
     parser.add_argument("--render", action="store_true", help="also render actual installed Z-Image weights")
+    parser.add_argument("--qwen", action="store_true", help="with --render, also benchmark installed Qwen Turbo text-to-image and reference editing")
     parser.add_argument("--cancel", action="store_true", help="with --render, also test targeted native cancellation")
     args = parser.parse_args()
-    if args.cancel and not args.render:
-        parser.error("--cancel requires --render")
+    if (args.cancel or args.qwen) and not args.render:
+        parser.error("--cancel and --qwen require --render")
     bin_dir = args.bin.expanduser().resolve()
     server = bin_dir / "siliconed-server"
     cli = bin_dir / "silicontrol"
@@ -61,9 +62,13 @@ def main():
                 duplicate = subprocess.run([str(server)], env=env, capture_output=True, text=True, timeout=5)
                 assert duplicate.returncode != 0, "Second server unexpectedly started."
                 for argv, code in [
-                    (("add", "--model", "qwen-image-2.1", "--", "test", "512x512", "42"), "unsupported_model"),
+                    (("add", "--model", "anima", "--", "test", "512x512", "42"), "unsupported_model"),
                     (("add", "--", "test", "2048x2048", "42"), "format"),
                     (("add", "--ref", "x.png", "--", "test"), "usage"),
+                    (("add", "--model", "qwen-image-2.1", "--image", "x.png", "--", "test"), "usage"),
+                    (("add", "--model", "qwen-image-2.1", "--steps", "7", "--", "test", "512x512", "42"), "usage"),
+                    (("add", "--model", "qwen-image-2.1", "--", "test", "720x720", "42"), "format"),
+                    (("add", "--model", "qwen-image-2.1", "--ref", "a", "--ref", "b", "--ref", "c", "--ref", "d", "--", "test"), "usage"),
                     (("cancel", "t999"), "unknown_job"),
                     (("wait", "t999", "--out", directory), "unknown_job"),
                 ]:
@@ -72,11 +77,12 @@ def main():
                 assert call("status")[1][-1]["worker_pid"] is None
                 print("PASS: private socket, single instance, idle status, unsupported inputs, unknown job, no worker launch")
                 if args.render:
-                    def collect(job, seed, size=512):
+                    def collect(job, seed, size=512, model="z-image", references=0):
                         rc, rows = call("wait", job, "--out", directory, timeout=1800)
                         assert rc == 0 and rows[-1]["jobs"][0]["outcome"] == "done", rows
                         image, = [row for row in rows if row.get("type") == "image"]
                         assert image["job"] == job and image["seed"] == seed, image
+                        assert image["model"] == model and image["references"] == references and image["edit"] == bool(references), image
                         path = Path(image["path"])
                         assert path.parent.resolve() == out.resolve(), path
                         with path.open("rb") as handle:
@@ -104,6 +110,15 @@ def main():
                     log.seek(0)
                     assert "Core AI\'s first call failed" not in log.read(), "Core AI witness failed."
                     print("PASS: isolated worker identity and 512 -> 1024 resolution change")
+                    if args.qwen:
+                        qwen = "qwen-image-2.1"
+                        rc, rows = call("add", "--model", qwen, "--steps", "8", "--", "Illustration of a red dragon guarding a castle gate", "512x512", "42")
+                        assert rc == 0, rows
+                        collect(rows[-1]["job"], 42, model=qwen)
+                        rc, rows = call("add", "--model", qwen, "--ref", str(first), "--steps", "8", "--", "Cover the castle and surrounding land in snow", "512x512", "43")
+                        assert rc == 0, rows
+                        collect(rows[-1]["job"], 43, model=qwen, references=1)
+                        print("PASS: Qwen Turbo text-to-image and one-reference instruction editing")
                     if args.cancel:
                         rc, rows = call("add", "--model", "z-image", "--steps", "8", "--batch", "2", "--", "Stormy castle", "512x512", "44")
                         assert rc == 0, rows

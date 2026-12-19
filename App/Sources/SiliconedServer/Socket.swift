@@ -58,7 +58,7 @@ final class Connection: @unchecked Sendable {
                     _ = recv(fd, &buffer, buffer.count, MSG_DONTWAIT)
                 }
             }
-            source.setCancelHandler { [self] in lock.withLock { close(fd) } }
+            source.setCancelHandler { [self] in _ = lock.withLock { close(fd) } }
             hangUp = source
             source.resume()
         }

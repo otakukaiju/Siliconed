@@ -1,4 +1,4 @@
-# Standalone inference server — Option C, milestone 0.1.1
+# Standalone inference server — Option C, milestone 0.2.0
 
 Experimental branch: `feature/standalone-inference-server`. This is a first native server slice, **not** a release or a fully compatible replacement for the Krita Bridge. The GUI and its normal CLI behavior are unchanged unless a client explicitly opts into the headless socket.
 
@@ -57,16 +57,28 @@ The headless worker now has its own process name (`silicore-server`) and generat
 
 If a client is explicitly pointed at the headless socket and it is absent, the client returns `server_not_running`; it never opens Siliconed.app. Unset `SILICONED_HEADLESS_SOCKET` to restore normal GUI behavior. Do not set `SILICONED_ROOT` to the runtime socket folder: it names the original model library's local folder, not the socket.
 
+## Qwen Turbo (non-commercial benchmark)
+
+Use the existing installed, previously reviewed Qwen Turbo weights and accepted license. No model download or license bypass is provided. Native Qwen editing is reference conditioning, not strength-based img2img.
+
+```sh
+"$SC" add --model qwen-image-2.1 --steps 8 --wait --out "$OUT" -- "An illustrated fantasy castle" 512x512 42
+"$SC" add --model qwen-image-2.1 --ref "/absolute/path/to/source.png" --steps 8 --wait --out "$OUT" -- "Cover the village in snow" 512x512 42
+```
+
+Repeat `--ref` up to three times; the first reference is the image being edited. Specify dimensions explicitly to control output aspect ratio (default 1024 square in this milestone). The engine's existing memory checks and reference preparation still govern the render.
+
 ## Scope and acceptance
 
-- Z-Image Turbo only; text-to-image and img2img, 512–1024 per side (multiples of 16), 4–12 steps, native batches of 1–8.
+- Z-Image Turbo: text-to-image and img2img, 512–1024 per side (multiples of 16), 4–12 steps.
+- Qwen-Image-2.1 Turbo: text-to-image and instruction editing via 1–3 `--ref` images, 512–1024 per side (multiples of 32), exactly the model's published 8 steps. `--image` and `--strength` are not valid for Qwen. Both models default to 1024 × 1024 when no size is specified and accept native batches of 1–8. Input files must be regular images ≤64 MiB and ≤4096 × 4096 pixels; no image-history IDs yet. The model card labels Qwen Research (non-commercial); existing accepted-license records are required, and this update does not grant commercial usage rights.
 - One active job (no server-side waiting queue); the existing bridge already has a local queue.
-- Status uses actual worker events and Engine.Progress. Pre-render compilation detail is not yet reported; fraction can remain at zero until the first render event. `last_job` exposes the last retained terminal result (including errors), and render failures are printed in the server terminal.
+- Status uses actual worker events and Engine.Progress. Pre-render specialization/measurement activity is exposed by the worker's `preparing` callback (`compiling`, `preparing.at`, `preparing.of`); the denoising fraction can remain zero until the first render event. `last_job` exposes the last retained terminal result (including errors), and render failures are printed in the server terminal.
 - Results are stored as PNG data for the latest four completed jobs (session-only) and only exported explicitly by `wait --out` or `add --wait --out`. Existing files are never overwritten; outputs use unique filenames. Output directories must already exist. No image history survives restart.
 - Job IDs are per daemon session. No automatic reconnect/retry across daemon restarts.
 - The `status`, `add`, `wait`, `cancel` fields deliberately follow the existing CLI for the supported subset, but the Krita v0.5.8.1 bridge has not been validated against this backend. Do not change its saved CLI path yet.
 - Model/license management is performed separately in the existing app. Unsupported flags and commands fail rather than silently falling back to the GUI.
-- Qwen editing, larger/adaptive resolutions, LoRA support, full CLI parity, queue/reconnect/cleanup hardening and native mask integration are later milestones.
+- Larger/adaptive resolutions, LoRA support, full CLI parity, queue/reconnect/cleanup hardening and native mask integration are later milestones.
 - A same-account local client is trusted to read an image and export to an existing directory. The private socket requires same-user peers and is inaccessible to other users. No TCP port is opened.
 
 Run the smoke tool below after building. It verifies the socket and no-GUI-fallback contract without weights; `--render` additionally exercises native generation and checks the exported PNG headers, dedicated worker identity and a 512-to-1024 resolution change after img2img.
@@ -76,6 +88,8 @@ python3 tools/headless-smoke.py "$BIN"
 python3 tools/headless-smoke.py "$BIN" --render
 # Optional native cancellation test as well:
 python3 tools/headless-smoke.py "$BIN" --render --cancel
+# Optional, only with already installed Qwen Turbo weights and accepted license (non-commercial test):
+python3 tools/headless-smoke.py "$BIN" --render --qwen
 ```
 
 With a server already running, the smoke tool refuses to start another. Start no separate server for this test; the script starts and stops its own. Actual Core AI performance and image quality are Mac-side validation gates.

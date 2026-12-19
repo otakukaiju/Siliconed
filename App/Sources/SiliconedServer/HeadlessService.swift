@@ -17,6 +17,7 @@ private final class PreparationSnapshot: @unchecked Sendable {
 actor HeadlessService {
     private let library: Library
     private let worker: EngineWorker
+    private let sessionID = UUID().uuidString
     private var active: Job?
     private var completed: [Job] = []
     private var nextJob = 0
@@ -111,7 +112,15 @@ actor HeadlessService {
     func handle(_ argv: [String], cwd: String, connection: Connection) async {
         do {
             guard let command = argv.first else { throw HeadlessFailure("usage", "Expected status, add, wait or cancel.") }
-            let args = Array(argv.dropFirst())
+            var args = Array(argv.dropFirst())
+            // Optional for humans; clients pin all commands after the initial status to a session.
+            // An old tN must not be allowed to cancel or collect a new server's different tN.
+            if args.first == "--session" {
+                guard args.count >= 2, args[1] == sessionID else {
+                    throw HeadlessFailure("session_mismatch", "Headless server restarted; this job belongs to a different session.")
+                }
+                args.removeFirst(2)
+            }
             switch command {
             case "status":
                 guard args.isEmpty else { throw HeadlessFailure("usage", "status takes no arguments.") }
@@ -151,7 +160,7 @@ actor HeadlessService {
 
     private func status() -> [String: Any] {
         let preparing = active == nil ? nil : preparation.get()
-        return ["ok": true, "backend": "siliconed-server", "server_version": "0.2.0",
+        return ["ok": true, "backend": "siliconed-server", "server_version": "0.2.1", "session_id": sessionID, "headless_protocol": 1,
          "library": library.root.path, "worker_pid": worker.pid as Any? ?? NSNull(),
          "computing_on": NSNull(), "neural_engine": neuralEngine,
          "running": active.map { $0.runningRow(compiling: preparing != nil) } as Any? ?? NSNull(),

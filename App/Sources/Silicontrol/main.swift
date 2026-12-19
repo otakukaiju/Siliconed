@@ -140,6 +140,12 @@ func ensureRunning() -> Bool {
 }
 
 let argv = Array(CommandLine.arguments.dropFirst())
+// A local capability probe for clients selecting the headless backend. Even an older CLI
+// answers unknown "help" topics without connecting to or launching the GUI.
+if argv == ["help", "headless"] {
+    printJSON(["ok": true, "backend": "siliconed-server", "headless_protocol": 1])
+    exit(0)
+}
 if let answer = RemoteControlHelp.answer(argv) {
     // Printed as `send` prints the app's answer: a page raw, a refusal as its JSON line.
     if let help = answer["help"] as? String { print(help); exit(0) }

@@ -32,6 +32,9 @@ def main():
         rows = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
         assert rows, (argv, result.returncode, result.stderr)
         return result.returncode, rows
+    # The capability probe is local-only even before any server is running.
+    rc, rows = call("help", "headless")
+    assert rc == 0 and rows[-1].get("headless_protocol") == 1, rows
     # An explicit missing socket must fail without launching the GUI.
     rc, rows = call("status")
     if rc == 0:
@@ -56,6 +59,13 @@ def main():
                 status = rows[-1]
                 assert status["backend"] == "siliconed-server" and status["running"] is None, status
                 assert status["worker_pid"] is None and status["neural_engine"] is True, status
+                session = status["session_id"]
+                assert status["headless_protocol"] == 1 and session, status
+                rc, rows = call("status", "--session", session)
+                assert rc == 0 and rows[-1]["session_id"] == session, rows
+                for command in ("status", "add", "wait", "cancel"):
+                    rc, rows = call(command, "--session", "stale-session")
+                    assert rc != 0 and rows[-1].get("error") == "session_mismatch", rows
                 assert stat.S_ISSOCK(socket.lstat().st_mode), socket
                 assert stat.S_IMODE(socket.stat().st_mode) == 0o600
                 assert socket.stat().st_uid == os.getuid()

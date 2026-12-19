@@ -1,4 +1,4 @@
-# Standalone inference server — Option C, milestone 0.2.0
+# Standalone inference server — Option C, milestone 0.2.1
 
 Experimental branch: `feature/standalone-inference-server`. This is a first native server slice, **not** a release or a fully compatible replacement for the Krita Bridge. The GUI and its normal CLI behavior are unchanged unless a client explicitly opts into the headless socket.
 
@@ -75,8 +75,8 @@ Repeat `--ref` up to three times; the first reference is the image being edited.
 - One active job (no server-side waiting queue); the existing bridge already has a local queue.
 - Status uses actual worker events and Engine.Progress. Pre-render specialization/measurement activity is exposed by the worker's `preparing` callback (`compiling`, `preparing.at`, `preparing.of`); the denoising fraction can remain zero until the first render event. `last_job` exposes the last retained terminal result (including errors), and render failures are printed in the server terminal.
 - Results are stored as PNG data for the latest four completed jobs (session-only) and only exported explicitly by `wait --out` or `add --wait --out`. Existing files are never overwritten; outputs use unique filenames. Output directories must already exist. No image history survives restart.
-- Job IDs are per daemon session. No automatic reconnect/retry across daemon restarts.
-- The `status`, `add`, `wait`, `cancel` fields deliberately follow the existing CLI for the supported subset, but the Krita v0.5.8.1 bridge has not been validated against this backend. Do not change its saved CLI path yet.
+- Job IDs are per daemon session. `status` reports `session_id` and `headless_protocol: 1`; clients may pass `--session SESSION_ID` immediately after `status`, `add`, `wait`, or `cancel` to reject stale jobs after a restart. `silicontrol help headless` reports local CLI capability without contacting the server or launching the app. No automatic reconnect/retry across daemon restarts.
+- The `status`, `add`, `wait`, `cancel` fields deliberately follow the existing CLI. Krita Bridge v0.6.0 adds an independent headless connection setting and requires this version's session-aware protocol. Keep the normal GUI CLI path unchanged; actual Krita validation remains a user-side gate.
 - Model/license management is performed separately in the existing app. Unsupported flags and commands fail rather than silently falling back to the GUI.
 - Larger/adaptive resolutions, LoRA support, full CLI parity, queue/reconnect/cleanup hardening and native mask integration are later milestones.
 - A same-account local client is trusted to read an image and export to an existing directory. The private socket requires same-user peers and is inaccessible to other users. No TCP port is opened.

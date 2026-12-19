@@ -30,7 +30,7 @@ func prepareDirectory(_ path: String) -> Int32 {
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments == ["--help"] || arguments == ["-h"] {
-    print("siliconed-server [--gpu-only] — foreground, local-only Z-Image and Qwen-Image-2.1 Turbo server v0.2.0")
+    print("siliconed-server [--gpu-only] — foreground, local-only Z-Image and Qwen-Image-2.1 Turbo server v0.2.1")
     print("Uses the installed Siliconed library and accepted licenses. Set SILICONED_ROOT to override the app's local folder.")
     print("Client: SILICONED_HEADLESS_SOCKET=\"$HOME/.siliconed-server/control.sock\" silicontrol status")
     exit(0)

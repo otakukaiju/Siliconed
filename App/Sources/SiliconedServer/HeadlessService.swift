@@ -1,0 +1,322 @@
+import Foundation
+import Siliconed
+import Measurement
+
+/// The controller owns exactly one worker render. Its actor serializes admission, cancellation and terminal state.
+/// Existing GUI model preflights, memory fuse, worker protocol and PNG encoder remain the authority.
+actor HeadlessService {
+    private let library: Library
+    private let worker: EngineWorker
+    private var active: Job?
+    private var completed: [Job] = []
+    private var nextJob = 0
+    private var nextImage = 0
+    private var waiters = 0
+    private let neuralEngine: Bool
+
+    init(library: Library, worker: EngineWorker, neuralEngine: Bool) {
+        self.library = library
+        self.worker = worker
+        self.neuralEngine = neuralEngine
+    }
+
+    private struct Output {
+        let id: String
+        let png: Data
+        let seed: UInt64
+        let width: Int
+        let height: Int
+        let steps: Int
+        let evaluations: Int
+        let seconds: Double
+        let neuralEngine: Double?
+    }
+
+    private struct Job {
+        let id: String
+        let prompt: String
+        let width: Int
+        let height: Int
+        let steps: Int
+        let seeds: [UInt64]
+        let source: String?
+        let strength: Double?
+        var outputs: [Output] = []
+        var stage: String? = nil
+        var step = 0
+        var total = 0
+        var batchImage = 1
+        var fraction = 0.0
+        var remaining: Double?
+        var cancelRequested = false
+        var outcome: String?
+        var failure: String?
+
+        func summary() -> [String: Any] {
+            var row: [String: Any] = [
+                "job": id, "model": "z-image", "prompt": prompt, "width": width, "height": height,
+                "steps": steps, "seeds": seeds.map { NSNumber(value: $0) },
+                "edit": false, "references": 0, "loras": [String]()
+            ]
+            if let source { row["start_image"] = source }
+            if let strength { row["strength"] = strength }
+            return row
+        }
+
+        func imageRow(_ output: Output) -> [String: Any] {
+            var row = summary()
+            row.removeValue(forKey: "seeds")
+            row["type"] = "image"
+            row["image"] = output.id
+            row["seed"] = NSNumber(value: output.seed)
+            row["width"] = output.width
+            row["height"] = output.height
+            row["steps"] = output.steps
+            row["evaluations"] = output.evaluations
+            row["seconds"] = output.seconds
+            if let rate = output.neuralEngine { row["neural_engine"] = rate }
+            return row
+        }
+
+        func runningRow() -> [String: Any] {
+            var row = summary()
+            row["stage"] = stage as Any? ?? NSNull()
+            row["step"] = step
+            row["steps_total"] = total
+            row["batch_image"] = batchImage
+            row["fraction"] = fraction
+            row["remaining_s"] = remaining as Any? ?? NSNull()
+            row["compiling"] = false
+            row["cancel_requested"] = cancelRequested
+            return row
+        }
+    }
+
+    func handle(_ argv: [String], cwd: String, connection: Connection) async {
+        do {
+            guard let command = argv.first else { throw HeadlessFailure("usage", "Expected status, add, wait or cancel.") }
+            let args = Array(argv.dropFirst())
+            switch command {
+            case "status":
+                guard args.isEmpty else { throw HeadlessFailure("usage", "status takes no arguments.") }
+                finish(connection, status())
+            case "add":
+                let spec = try HeadlessOrder.parse(args)
+                let folder = try outputFolder(spec.order.folder, cwd: cwd)
+                let job = try submit(spec, cwd: cwd)
+                if spec.order.wait {
+                    var row = job.summary()
+                    row["type"] = "added"
+                    connection.send(Response.rowLine(row))
+                    try await wait(job.id, folder: folder, connection: connection)
+                } else {
+                    var row = job.summary()
+                    row["ok"] = true
+                    row["position"] = 0
+                    finish(connection, row)
+                }
+            case "wait":
+                guard case .success(let flags) = Flags.scan(args, valued: ["--out"], switches: []),
+                      flags.allWords.count == 1 else { throw HeadlessFailure("usage", "wait tN [--out DIR]") }
+                let folder = try outputFolder(flags.value("--out"), cwd: cwd)
+                try await wait(flags.allWords[0], folder: folder, connection: connection)
+            case "cancel":
+                guard args.count == 1 else { throw HeadlessFailure("usage", "cancel tN") }
+                finish(connection, try cancel(args[0]))
+            default:
+                throw HeadlessFailure("unsupported_command", "Headless v0.1 supports status, add, wait and cancel only.")
+            }
+        } catch let error as HeadlessFailure {
+            finish(connection, Response.failure(error.code, error.description))
+        } catch {
+            finish(connection, Response.failure("render", String(describing: error)))
+        }
+    }
+
+    private func status() -> [String: Any] {
+        ["ok": true, "backend": "siliconed-server", "server_version": "0.1.0",
+         "library": library.root.path, "worker_pid": worker.pid as Any? ?? NSNull(),
+         "computing_on": NSNull(), "neural_engine": neuralEngine,
+         "running": active.map { $0.runningRow() } as Any? ?? NSNull(),
+         "queue": [String](), "waiting_for_license": [String](),
+         "queue_remaining_s": 0, "remaining_complete": active == nil,
+         "installing": NSNull(), "preparing": NSNull(), "compiling": false,
+         "start_image": NSNull(), "last_image": NSNull(),
+         "writer": ["state": "writer_absent"],
+         "beta": ["steps": false, "more_solvers": false, "negative_lora": false, "size_scales": false],
+         "history_images": completed.reduce(0) { $0 + $1.outputs.count },
+         "memory": ["budget_bytes": MemoryBudget.budget, "default_bytes": MemoryBudget.standard,
+                    "chosen": MemoryBudget.chosen != nil,
+                    "range_bytes": [MemoryBudget.range.lowerBound, MemoryBudget.range.upperBound]]]
+    }
+
+    private func absolute(_ path: String, cwd: String) -> URL {
+        URL(fileURLWithPath: (path as NSString).expandingTildeInPath,
+            relativeTo: URL(fileURLWithPath: cwd, isDirectory: true)).standardizedFileURL
+    }
+
+    private func outputFolder(_ path: String?, cwd: String) throws -> URL? {
+        guard let path, !path.isEmpty else { return nil }
+        let url = absolute(path, cwd: cwd)
+        // The Krita bridge already creates its private destination. Do not create arbitrary directories.
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue else {
+            throw HeadlessFailure("write", "Output directory must already exist: \(url.path)")
+        }
+        return url
+    }
+
+    private func submit(_ spec: HeadlessOrder, cwd: String) throws -> Job {
+        guard active == nil else { throw HeadlessFailure("busy", "One active native batch at a time; wait for it to finish.") }
+        try library.checkReachable()
+        guard let card = ModelCard.withID("z-image") else { throw HeadlessFailure("model", "Z-Image card missing.") }
+        try Preflight.check(card: card, width: spec.width, height: spec.height, licenseAccepted: library.isLicenseAccepted(card))
+        if let missing = card.missing(in: library) {
+            throw HeadlessFailure("model_not_installed", "Install Z-Image Turbo in Siliconed first: \(missing)")
+        }
+        var input: ImageRGB?
+        var source: String?
+        var strength: Double?
+        if let path = spec.order.image {
+            let url = absolute(path, cwd: cwd)
+            let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard attributes.isRegularFile == true, let bytes = attributes.fileSize, bytes <= 64 * 1024 * 1024 else {
+                throw HeadlessFailure("image", "Use a regular image file no larger than 64 MiB.")
+            }
+            input = try ImageRGB(contentsOf: url)
+            source = url.lastPathComponent
+            let s = spec.order.strength ?? StartImage.defaultStrength(for: card.family)
+            guard Strength.startStep(steps: spec.steps, strength: s) < spec.steps else {
+                throw HeadlessFailure("usage", "Strength leaves no denoising evaluations.")
+            }
+            strength = s
+        }
+        let prompt = spec.order.prompt!  // checked by HeadlessOrder
+        let request = Request(prompt, width: spec.width, height: spec.height, seed: spec.seeds[0],
+                              steps: spec.steps, image: input, strength: strength ?? Strength.defaultValue, previews: false)
+        let cells = spec.seeds.map { Request.Cell(seed: $0, strength: request.strength) }
+        nextJob += 1
+        let job = Job(id: "t\(nextJob)", prompt: prompt, width: spec.width, height: spec.height, steps: spec.steps,
+                      seeds: spec.seeds, source: source, strength: strength)
+        active = job
+        // Register synchronously before publishing the ID, so a concurrent cancel can find the worker call.
+        let events = worker.render(request, cells: cells, model: "z-image", library: library)
+        let id = job.id
+        Task { await consume(id, events: events) }
+        return job
+    }
+
+    private func consume(_ id: String, events: AsyncThrowingStream<Engine.Event, Error>) async {
+        var progress = Engine.Progress()
+        var outcome = "done"
+        var message: String?
+        do {
+            for try await event in events {
+                guard active?.id == id else { break }
+                progress.receive(event)
+                active?.fraction = progress.fraction
+                active?.remaining = progress.estimatedRemaining
+                switch event {
+                case .stage(let stage, let image):
+                    active?.stage = stage.rawValue
+                    active?.batchImage = image + 1
+                    if stage == .denoising { active?.step = 0; active?.total = 0 }
+                case let .step(image, index, total, _, _, _, _):
+                    active?.batchImage = image + 1
+                    active?.step = index
+                    active?.total = total
+                case .image(_, let render):
+                    nextImage += 1
+                    do {
+                        let result = Output(id: "i\(nextImage)", png: try render.image.png(metadata: render.metadata),
+                                            seed: render.seed, width: render.image.width, height: render.image.height,
+                                            steps: render.steps, evaluations: render.evaluations, seconds: render.timings.total,
+                                            neuralEngine: render.footprints.neuralEngine)
+                        active?.outputs.append(result)
+                    } catch {
+                        // Continue consuming until the worker's terminal event, even if PNG encoding fails.
+                        outcome = "error"
+                        message = String(describing: error)
+                    }
+                case .warning(let warning):
+                    FileHandle.standardError.write(Data(("worker warning: " + warning + "\n").utf8))
+                default: break
+                }
+            }
+            if outcome == "done", let job = active, job.outputs.count != job.seeds.count {
+                outcome = job.cancelRequested ? "stopped" : "error"
+                message = outcome == "error" ? "Not all batch images were produced." : nil
+            }
+        } catch {
+            if let engine = error as? EngineError, case .cancelled = engine {
+                outcome = "stopped"
+            } else {
+                outcome = "error"
+                message = String(describing: error)
+            }
+        }
+        guard var job = active, job.id == id else { return }
+        job.outcome = outcome
+        job.failure = message
+        completed.append(job)
+        // Bounded session-only PNG cache. A wait on an evicted ID is explicitly refused.
+        if completed.count > 4 { completed.removeFirst(completed.count - 4) }
+        active = nil
+    }
+
+    private func cancel(_ id: String) throws -> [String: Any] {
+        if completed.contains(where: { $0.id == id }) {
+            return ["ok": true, "stopped": NSNull(), "removed": [String](), "already_finished": [id]]
+        }
+        guard active?.id == id else { throw HeadlessFailure("unknown_job", "No job \(id) in this server session.") }
+        if active?.cancelRequested == true || worker.requestSingleRenderStop() {
+            active?.cancelRequested = true
+            return ["ok": true, "stopped": id, "removed": [String](), "already_finished": [String]()]
+        }
+        // Worker has already sent its terminal event, which the actor is still consuming.
+        return ["ok": true, "stopped": NSNull(), "removed": [String](), "already_finished": [id]]
+    }
+
+    private func wait(_ id: String, folder: URL?, connection: Connection) async throws {
+        guard waiters < 8 else { throw HeadlessFailure("busy", "Too many wait clients.") }
+        waiters += 1
+        defer { waiters -= 1 }
+        while active?.id == id {
+            if connection.isGone { connection.shutDown(); return }
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        guard let job = completed.first(where: { $0.id == id }) else {
+            throw HeadlessFailure("unknown_job", "No retained job \(id) in this server session.")
+        }
+        var ids: [String] = []
+        var exportFailure: String?
+        for output in job.outputs {
+            var row = job.imageRow(output)
+            if let folder {
+                do {
+                    let name = "z-image-\(output.width)x\(output.height)-\(output.seed)-\(UUID().uuidString).png"
+                    let file = folder.appendingPathComponent(name)
+                    // Never overwrite a user's existing image on a repeated wait.
+                    try output.png.write(to: file, options: .withoutOverwriting)
+                    row["path"] = file.path
+                } catch {
+                    exportFailure = String(describing: error)
+                    break
+                }
+            }
+            ids.append(output.id)
+            connection.send(Response.rowLine(row))
+        }
+        let outcome = exportFailure == nil ? (job.outcome ?? "error") : "error"
+        var verdict: [String: Any] = ["job": id, "images": ids, "outcome": outcome]
+        if let message = exportFailure ?? job.failure { verdict["message"] = message }
+        var response: [String: Any] = ["ok": outcome == "done", "jobs": [verdict]]
+        if outcome != "done" { response["error"] = "render" }
+        finish(connection, response)
+    }
+
+    private func finish(_ connection: Connection, _ row: [String: Any]) {
+        connection.send(Response.rowLine(row))
+        connection.shutDown()
+    }
+}

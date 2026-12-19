@@ -8,6 +8,7 @@ let package = Package(
     platforms: [.macOS("27.0")],
     products: [
         .executable(name: "SiliconedApp", targets: ["SiliconedApp"]),
+        .executable(name: "siliconed-server", targets: ["SiliconedServer"]),
         .executable(name: "silicontrol", targets: ["Silicontrol"]),
         .executable(name: "siliconed", targets: ["SiliconedCommand"]),
         // The app's engine, in a process of its own (`WorkerServer`): the app's renders and writer run there, under B,
@@ -34,6 +35,7 @@ let package = Package(
         // target is named apart because the file system does not tell `Siliconed` from `siliconed`.
         .target(name: "Verification", dependencies: ["Siliconed", "SiliCore", "Measurement"]),
         .executableTarget(name: "SiliconedCommand", dependencies: ["Verification"]),
+        .executableTarget(name: "SiliconedServer", dependencies: ["Siliconed", "SilicontrolHelp", "Measurement"]),
         .executableTarget(name: "SiliconedWorker", dependencies: ["Siliconed"]),
         // The fast target: pure functions and small synthetic files, no map and no golden tensor.
         .testTarget(name: "SiliconedTests", dependencies: ["Siliconed", "SilicontrolHelp", "Verification", "Measurement", "SiliCore"]),

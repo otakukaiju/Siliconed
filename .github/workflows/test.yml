@@ -35,3 +35,12 @@ jobs:
       - name: App
         run: swift test
         working-directory: App
+
+      # Option C: compile the new products and check the headless control path without models.
+      - name: Headless server smoke (no weights)
+        working-directory: App
+        run: |
+          swift build --product siliconed-server
+          swift build --product silicontrol
+          swift build --product silicore-worker
+          python3 tools/headless-smoke.py "$(swift build --show-bin-path)"

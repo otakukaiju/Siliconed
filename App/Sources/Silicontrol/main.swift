@@ -27,7 +27,9 @@ let library: String = {
     let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     return support.appendingPathComponent("Siliconed").path
 }()
-let socketPath = library + "/silicontrol.sock"
+// An explicitly selected server never falls back to launching the GUI.
+let headlessSocket = environment["SILICONED_HEADLESS_SOCKET"]
+let socketPath = headlessSocket ?? (library + "/silicontrol.sock")
 
 func printJSON(_ object: [String: Any]) {
     let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
@@ -108,6 +110,10 @@ func ownBundle() -> String? {
 @discardableResult
 func ensureRunning() -> Bool {
     if let fd = connect() { close(fd); return true }
+    if headlessSocket != nil {
+        fail("server_not_running", "siliconed-server does not answer on \(socketPath)",
+             hint: "Start siliconed-server in a terminal; headless mode never launches Siliconed.app.")
+    }
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     var arguments = ["-g"]   // without stealing the foreground
@@ -141,6 +147,7 @@ if let answer = RemoteControlHelp.answer(argv) {
     exit(2)
 }
 if argv.first == "open" {
+    if headlessSocket != nil { fail("usage", "open is not a headless command; start siliconed-server manually", exit: 2) }
     let already = ensureRunning()
     printJSON(["ok": true, "message": already ? "Siliconed was already open" : "Siliconed open", "socket": socketPath])
     exit(0)

@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Mac-side smoke test of the standalone native server. No inference dependencies."""
+import argparse
+import json
+import os
+from pathlib import Path
+import stat
+import struct
+import subprocess
+import tempfile
+import time
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bin", type=Path, help="swift build -c release --show-bin-path")
+    parser.add_argument("--render", action="store_true", help="also render actual installed Z-Image weights")
+    parser.add_argument("--cancel", action="store_true", help="with --render, also test targeted native cancellation")
+    args = parser.parse_args()
+    if args.cancel and not args.render:
+        parser.error("--cancel requires --render")
+    bin_dir = args.bin.expanduser().resolve()
+    server = bin_dir / "siliconed-server"
+    cli = bin_dir / "silicontrol"
+    for executable in [server, cli, bin_dir / "silicore-worker"]:
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise SystemExit(f"Build {executable.name} first.")
+    socket = Path.home() / ".siliconed-server" / "control.sock"
+    env = dict(os.environ, SILICONED_HEADLESS_SOCKET=str(socket))
+    def call(*argv, timeout=15):
+        result = subprocess.run([str(cli), *argv], env=env, capture_output=True, text=True, timeout=timeout)
+        rows = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        assert rows, (argv, result.returncode, result.stderr)
+        return result.returncode, rows
+    # An explicit missing socket must fail without launching the GUI.
+    rc, rows = call("status")
+    if rc == 0:
+        raise SystemExit("Stop the running standalone server before this test.")
+    assert rows[-1].get("error") == "server_not_running", rows
+    with tempfile.TemporaryDirectory(prefix="siliconed-headless-smoke-") as directory:
+        out = Path(directory)
+        with (out / "server.log").open("w+") as log:
+            p = subprocess.Popen([str(server)], env=env, stdout=log, stderr=log)
+            try:
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    if p.poll() is not None:
+                        log.seek(0)
+                        raise RuntimeError(log.read())
+                    rc, rows = call("status")
+                    if rc == 0:
+                        break
+                    time.sleep(0.2)
+                else:
+                    raise RuntimeError("Server startup timed out.")
+                status = rows[-1]
+                assert status["backend"] == "siliconed-server" and status["running"] is None, status
+                assert status["worker_pid"] is None and status["neural_engine"] is True, status
+                assert stat.S_ISSOCK(socket.lstat().st_mode), socket
+                assert stat.S_IMODE(socket.stat().st_mode) == 0o600
+                assert socket.stat().st_uid == os.getuid()
+                duplicate = subprocess.run([str(server)], env=env, capture_output=True, text=True, timeout=5)
+                assert duplicate.returncode != 0, "Second server unexpectedly started."
+                for argv, code in [
+                    (("add", "--model", "qwen-image-2.1", "--", "test", "512x512", "42"), "unsupported_model"),
+                    (("add", "--", "test", "2048x2048", "42"), "format"),
+                    (("add", "--ref", "x.png", "--", "test"), "usage"),
+                    (("cancel", "t999"), "unknown_job"),
+                    (("wait", "t999", "--out", directory), "unknown_job"),
+                ]:
+                    rc, rows = call(*argv)
+                    assert rc != 0 and rows[-1].get("error") == code, (argv, rows)
+                assert call("status")[1][-1]["worker_pid"] is None
+                print("PASS: private socket, single instance, idle status, unsupported inputs, unknown job, no worker launch")
+                if args.render:
+                    def collect(job, seed):
+                        rc, rows = call("wait", job, "--out", directory, timeout=900)
+                        assert rc == 0 and rows[-1]["jobs"][0]["outcome"] == "done", rows
+                        image, = [row for row in rows if row.get("type") == "image"]
+                        assert image["job"] == job and image["seed"] == seed, image
+                        path = Path(image["path"])
+                        assert path.parent.resolve() == out.resolve(), path
+                        with path.open("rb") as handle:
+                            header = handle.read(24)
+                        assert header[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", header[16:24]) == (512,512), image
+                        return path
+                    rc, rows = call("add", "--model", "z-image", "--steps", "8", "--", "Red dragon at the gate", "512x512", "42")
+                    assert rc == 0, rows
+                    first = collect(rows[-1]["job"], 42)
+                    rc, rows = call("add", "--model", "z-image", "--image", str(first), "--strength", "0.57", "--", "Snowy castle gate", "512x512", "43")
+                    assert rc == 0, rows
+                    collect(rows[-1]["job"], 43)
+                    print("PASS: actual native Z-Image text-to-image and img2img, 512x512 PNG exports")
+                    if args.cancel:
+                        rc, rows = call("add", "--model", "z-image", "--steps", "8", "--batch", "2", "--", "Stormy castle", "512x512", "44")
+                        assert rc == 0, rows
+                        job = rows[-1]["job"]
+                        rc, rows = call("cancel", job)
+                        assert rc == 0 and (rows[-1].get("stopped") == job or job in rows[-1].get("already_finished", [])), rows
+                        rc, rows = call("wait", job, "--out", directory, timeout=900)
+                        terminal = rows[-1]["jobs"][0]
+                        assert terminal["job"] == job and terminal["outcome"] in ("stopped", "done"), rows
+                        assert call("status")[1][-1]["running"] is None
+                        print("PASS: targeted cancellation or completion race, terminal:", terminal["outcome"])
+            except Exception:
+                log.flush()
+                log.seek(0)
+                print(log.read())
+                raise
+            finally:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait()
+        assert not socket.exists(), "Server left its socket after shutdown."
+        rc, rows = call("status")
+        assert rc != 0 and rows[-1].get("error") == "server_not_running", rows
+        print("PASS: clean shutdown and fail-closed CLI")
+
+if __name__ == "__main__":
+    main()

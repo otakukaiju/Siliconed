@@ -25,11 +25,36 @@ actor HeadlessService {
     private var waiters = 0
     private let neuralEngine: Bool
     private let preparation: PreparationSnapshot
+    private let managed: Bool
+    private let onShutdown: @Sendable () -> Void
+    private var idleSeconds: Int
+    private let clock = ContinuousClock()
+    private var lastActivity = ContinuousClock().now
+    private var shuttingDown = false
+    private var resultReplies = 0
 
-    init(library: Library, worker: EngineWorker, neuralEngine: Bool) {
+    // Foreground mode keeps its original behavior; the managed server defaults to 5 minutes.
+    private var canStop: Bool { active == nil && waiters == 0 && resultReplies == 0 }
+
+    private func touch() { lastActivity = clock.now }
+
+    func checkIdle() -> Bool {
+        if shuttingDown { return true }
+        guard idleSeconds > 0, canStop,
+              lastActivity.duration(to: clock.now) >= .seconds(idleSeconds) else { return false }
+        shuttingDown = true
+        onShutdown()
+        return true
+    }
+
+    init(library: Library, worker: EngineWorker, neuralEngine: Bool,
+         managed: Bool, onShutdown: @escaping @Sendable () -> Void) {
         self.library = library
         self.worker = worker
         self.neuralEngine = neuralEngine
+        self.managed = managed
+        self.idleSeconds = managed ? 300 : 0
+        self.onShutdown = onShutdown
         let preparation = PreparationSnapshot()
         self.preparation = preparation
         worker.preparing = { preparation.set($0) }
@@ -121,7 +146,24 @@ actor HeadlessService {
                 }
                 args.removeFirst(2)
             }
+            if shuttingDown && command != "status" {
+                throw HeadlessFailure("shutting_down", "Server is stopping; retry with a new session.")
+            }
             switch command {
+            case "configure-idle":
+                guard managed, args.count == 1, let seconds = Int(args[0]),
+                      seconds == 0 || (10...86400).contains(seconds) else {
+                    throw HeadlessFailure("usage", "Managed idle timeout must be 0 (off) or 10–86400 seconds.")
+                }
+                idleSeconds = seconds
+                touch()
+                finish(connection, status())
+            case "shutdown":
+                guard args.isEmpty else { throw HeadlessFailure("usage", "shutdown takes no arguments.") }
+                guard canStop else { throw HeadlessFailure("busy", "Server is rendering or collecting results. Cancel/wait first.") }
+                shuttingDown = true
+                connection.send(Response.rowLine(["ok": true, "state": "stopping", "session_id": sessionID]))
+                connection.shutDown(onClosed: onShutdown)
             case "status":
                 guard args.isEmpty else { throw HeadlessFailure("usage", "status takes no arguments.") }
                 finish(connection, status())
@@ -149,7 +191,7 @@ actor HeadlessService {
                 guard args.count == 1 else { throw HeadlessFailure("usage", "cancel tN") }
                 finish(connection, try cancel(args[0]))
             default:
-                throw HeadlessFailure("unsupported_command", "Headless v0.2 supports status, add, wait and cancel only.")
+                throw HeadlessFailure("unsupported_command", "Unsupported headless command. Use status, add, wait, cancel or silicontrol server help.")
             }
         } catch let error as HeadlessFailure {
             finish(connection, Response.failure(error.code, error.description))
@@ -160,7 +202,10 @@ actor HeadlessService {
 
     private func status() -> [String: Any] {
         let preparing = active == nil ? nil : preparation.get()
-        return ["ok": true, "backend": "siliconed-server", "server_version": "0.2.1", "session_id": sessionID, "headless_protocol": 1,
+        return ["ok": true, "backend": "siliconed-server", "server_version": "0.3.0", "session_id": sessionID, "headless_protocol": 1,
+         "lifecycle_protocol": 1, "managed": managed, "idle_seconds": idleSeconds,
+         "state": shuttingDown ? "stopping" : (canStop ? "running" : "busy"),
+         "can_stop": canStop && !shuttingDown,
          "library": library.root.path, "worker_pid": worker.pid as Any? ?? NSNull(),
          "computing_on": NSNull(), "neural_engine": neuralEngine,
          "running": active.map { $0.runningRow(compiling: preparing != nil) } as Any? ?? NSNull(),
@@ -251,6 +296,7 @@ actor HeadlessService {
                       seeds: spec.seeds, source: source, strength: strength)
         preparation.set(nil)
         active = job
+        touch()
         // Register synchronously before publishing the ID, so a concurrent cancel can find the worker call.
         let events = worker.render(request, cells: cells, model: card.id, library: library)
         let id = job.id
@@ -318,6 +364,7 @@ actor HeadlessService {
         if completed.count > 4 { completed.removeFirst(completed.count - 4) }
         active = nil
         preparation.set(nil)
+        touch()
     }
 
     private func cancel(_ id: String) throws -> [String: Any] {
@@ -336,7 +383,8 @@ actor HeadlessService {
     private func wait(_ id: String, folder: URL?, connection: Connection) async throws {
         guard waiters < 8 else { throw HeadlessFailure("busy", "Too many wait clients.") }
         waiters += 1
-        defer { waiters -= 1 }
+        touch()
+        defer { waiters -= 1; touch() }
         while active?.id == id {
             if connection.isGone { connection.shutDown(); return }
             try await Task.sleep(for: .milliseconds(150))
@@ -368,7 +416,17 @@ actor HeadlessService {
         if let message = exportFailure ?? job.failure { verdict["message"] = message }
         var response: [String: Any] = ["ok": outcome == "done", "jobs": [verdict]]
         if outcome != "done" { response["error"] = "render" }
-        finish(connection, response)
+        // Keep shutdown blocked until the final result rows have actually drained to the socket.
+        resultReplies += 1
+        connection.send(Response.rowLine(response))
+        connection.shutDown { [self] in
+            Task { await resultReplyClosed() }
+        }
+    }
+
+    private func resultReplyClosed() {
+        resultReplies -= 1
+        touch()
     }
 
     private func finish(_ connection: Connection, _ row: [String: Any]) {
@@ -376,3 +434,4 @@ actor HeadlessService {
         connection.shutDown()
     }
 }
+

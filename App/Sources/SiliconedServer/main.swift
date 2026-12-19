@@ -1,4 +1,4 @@
-// Experimental foreground daemon. No AppKit/SwiftUI application, no auto-launch, no network listener.
+// Local daemon: foreground or explicitly started by the per-user launchd service. No network listener.
 import Darwin
 import Foundation
 import Siliconed
@@ -30,13 +30,16 @@ func prepareDirectory(_ path: String) -> Int32 {
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments == ["--help"] || arguments == ["-h"] {
-    print("siliconed-server [--gpu-only] — foreground, local-only Z-Image and Qwen-Image-2.1 Turbo server v0.2.1")
+    print("siliconed-server [--gpu-only] [--managed] — local-only Z-Image and Qwen-Image-2.1 Turbo server v0.3.0")
     print("Uses the installed Siliconed library and accepted licenses. Set SILICONED_ROOT to override the app's local folder.")
     print("Client: SILICONED_HEADLESS_SOCKET=\"$HOME/.siliconed-server/control.sock\" silicontrol status")
     exit(0)
 }
-guard arguments.isEmpty || arguments == ["--gpu-only"] else { die("Usage: siliconed-server [--gpu-only]") }
-let neuralEngine = arguments.isEmpty
+guard arguments.allSatisfy({ ["--gpu-only", "--managed"].contains($0) }), Set(arguments).count == arguments.count else {
+    die("Usage: siliconed-server [--gpu-only] [--managed]")
+}
+let neuralEngine = !arguments.contains("--gpu-only")
+let managed = arguments.contains("--managed")
 let environment = ProcessInfo.processInfo.environment
 if let raw = environment["SILICONED_MEMORY_BUDGET_GB"] {
     guard let gib = Double(raw), gib.isFinite, gib >= 4,
@@ -70,7 +73,17 @@ CoreAI.neuralEngine = neuralEngine
 CoreAI.debugLive = false
 Licenses.implicit = false
 let worker = EngineWorker(executable: workerURL)
-let service = HeadlessService(library: library, worker: worker, neuralEngine: neuralEngine)
+// Schedule cleanup on the main queue for both a cooperative idle stop and terminal signals.
+let stopServer: @Sendable () -> Void = {
+    DispatchQueue.main.async {
+        worker.stop()
+        unlink(socketPath)
+        close(lockFD)
+        exit(0)
+    }
+}
+let service = HeadlessService(library: library, worker: worker, neuralEngine: neuralEngine,
+                              managed: managed, onShutdown: stopServer)
 let listener: DispatchSourceRead
 do {
     listener = try Socket.startListening(socketPath) { argv, cwd, connection in
@@ -82,14 +95,17 @@ do {
 let signals = [SIGINT, SIGTERM].map { value -> DispatchSourceSignal in
     signal(value, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: value, queue: .main)
-    source.setEventHandler {
-        worker.stop()  // closing the pipe exits the existing worker process
-        unlink(socketPath)
-        close(lockFD)
-        exit(0)
-    }
+    source.setEventHandler(handler: stopServer)
     source.resume()
     return source
 }
 FileHandle.standardOutput.write(Data("siliconed-server listening on \(socketPath)\nLibrary: \(library.root.path)\nNeural Engine: \(neuralEngine ? "on" : "off")\n".utf8))
+// A status-only client does not keep the model warm. Never stop in the middle of a job.
+Task {
+    while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(1))
+        if await service.checkIdle() { break }
+    }
+}
 dispatchMain()
+

@@ -81,8 +81,9 @@ final class Connection: @unchecked Sendable {
     }
 
     /// Closes after the pending writes; watched (`whenGone`), the descriptor is closed once the watch is let go.
-    func shutDown() {
+    func shutDown(onClosed: (@Sendable () -> Void)? = nil) {
         writings.async { [self] in
+            defer { onClosed?() }
             guard let source = hangUp else {
                 lock.withLock { _broken = true; close(fd) }
                 return
@@ -253,3 +254,4 @@ enum Response {
         return o
     }
 }
+

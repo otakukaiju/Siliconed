@@ -1,13 +1,13 @@
-# Standalone inference server — Option C, milestone 0.2.1
+# Standalone inference server — Option C, milestone 0.3.0
 
-Experimental branch: `feature/standalone-inference-server`. This is a first native server slice, **not** a release or a fully compatible replacement for the Krita Bridge. The GUI and its normal CLI behavior are unchanged unless a client explicitly opts into the headless socket.
+Experimental branch: `feature/standalone-inference-server`. This experimental server supports managed on-demand lifecycle and the validated Z-Image/Qwen inference protocol; native lifecycle acceptance remains pending. The GUI and its normal CLI behavior are unchanged unless a client explicitly opts into the headless socket.
 
 ## Architecture
 
 ```
 silicontrol (SILICONED_HEADLESS_SOCKET explicitly set)
     -> private Unix socket (~/.siliconed-server/control.sock)
-    -> siliconed-server (foreground Swift executable, no GUI lifecycle)
+    -> siliconed-server (foreground or user-managed launchd, no GUI lifecycle)
     -> EngineWorker -> silicore-server -> Core AI / Metal / Neural Engine
 ```
 
@@ -28,7 +28,7 @@ BIN="$(swift build -c release --show-bin-path)"
 "$BIN/siliconed-server"
 ```
 
-Leave the foreground terminal running. The worker is launched lazily on the first accepted render; restarting the daemon discards its session history. Ctrl-C/SIGTERM stops the worker through its input pipe and removes the private socket. A stale socket after a crash is handled on the next start; a second server cannot take over a live daemon's lock. No launchd or background installation is performed.
+Leave the foreground terminal running. The worker is launched lazily on the first accepted render; restarting the daemon discards its session history. Ctrl-C/SIGTERM stops the worker through its input pipe and removes the private socket. A stale socket after a crash is handled on the next start; a second server cannot take over a live daemon's lock. The foreground command does not install a launchd job or enable idle timeout.
 
 In a second terminal, in the same worktree's App directory:
 
@@ -57,6 +57,47 @@ The headless worker now has its own process name (`silicore-server`) and generat
 
 If a client is explicitly pointed at the headless socket and it is absent, the client returns `server_not_running`; it never opens Siliconed.app. Unset `SILICONED_HEADLESS_SOCKET` to restore normal GUI behavior. Do not set `SILICONED_ROOT` to the runtime socket folder: it names the original model library's local folder, not the socket.
 
+## Managed background service (v0.3.0)
+
+Stop any old foreground daemon before upgrading. From the built App directory:
+
+```sh
+BIN="$(swift build -c release --show-bin-path)"
+SC="$BIN/silicontrol"
+"$SC" help headless
+"$SC" server status
+"$SC" server start --idle-seconds 300
+"$SC" server status
+"$SC" server stop
+```
+
+Management commands always use the fixed account-local headless socket, irrespective of a shell's GUI settings. They do not launch the GUI. The launchd job is bootstrapped **only on explicit start** into the current GUI login domain (no sudo); its plist lives under `~/.siliconed-server`, not in LaunchAgents, with RunAtLoad/KeepAlive false. It does not start on login or restart itself after idle exit. The native worker remains lazy. Repeated start uses the existing session and updates the managed idle timeout rather than creating a second daemon. Foreground mode remains available, with idle timeout off; a managed start against a foreground instance reuses it without changing its timeout. The managed service uses the standard library and GPU + ANE configuration; use foreground for custom environment overrides or GPU-only tests.
+
+- Default idle interval: 300 seconds; 0 disables; CLI accepts 10–86400 seconds. Inactivity is measured with a monotonic clock from startup or the latest accepted job, job completion or result collection, not from passive status polling. No idle shutdown during rendering, wait or draining result rows.
+- Stop is cooperative, session-pinned, and refused while active or exporting. Cancel the generation explicitly if needed and wait for its terminal verdict. A stopped daemon frees its worker and process resources; exported images remain, but unexported in-memory results and job IDs do not survive stop/idle exit.
+- Native start/stop/status aliases may be created as symlinks to the new silicontrol executable:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+for cmd in siliconed-start siliconed-stop siliconed-status; do
+    ln -s "$SC" "$HOME/.local/bin/$cmd"
+done
+```
+
+Ensure ~/.local/bin is on PATH. Do not overwrite existing scripts without reviewing them. These names call the same CLI's service manager without requiring SILICONED_HEADLESS_SOCKET. The existing low-level CLI commands still require the explicit socket variable.
+
+- Krita Bridge 0.6.1 offers Start/Stop/Refresh, automatic start on Generate/Edit (default on in Option C only), and idle minutes (default 5, 0 off). No start at Krita launch, backend selection or status refresh. No auto-restart of an already submitted job after daemon loss. The bridge verifies the local lifecycle capability before sending management commands.
+- The private service log is `~/.siliconed-server/server.log`. Diagnose launchd registration with `launchctl print gui/$(id -u)/com.otakukaiju.siliconed.local-server`. If relocating the worktree, first stop it using the CLI, confirm stopped, then unregister the old inactive job with `launchctl bootout gui/$(id -u)/com.otakukaiju.siliconed.local-server`. Rebuilding in the existing directory needs no re-registration. The CLI never boots out or force-kills a job automatically.
+- Keep the GUI engine closed while using headless inference; stop the standalone server before switching to GPU-heavy Option A usage to avoid competing for unified memory.
+
+Optional Mac-side lifecycle smoke (no weights or Python inference oracle; stop the existing server first):
+
+```sh
+python3 tools/headless-lifecycle-smoke.py "$BIN"
+# additionally validate a real installed Z-Image render and busy stop refusal:
+python3 tools/headless-lifecycle-smoke.py "$BIN" --render
+```
+
 ## Qwen Turbo (non-commercial benchmark)
 
 Use the existing installed, previously reviewed Qwen Turbo weights and accepted license. No model download or license bypass is provided. Native Qwen editing is reference conditioning, not strength-based img2img.
@@ -76,7 +117,7 @@ Repeat `--ref` up to three times; the first reference is the image being edited.
 - Status uses actual worker events and Engine.Progress. Pre-render specialization/measurement activity is exposed by the worker's `preparing` callback (`compiling`, `preparing.at`, `preparing.of`); the denoising fraction can remain zero until the first render event. `last_job` exposes the last retained terminal result (including errors), and render failures are printed in the server terminal.
 - Results are stored as PNG data for the latest four completed jobs (session-only) and only exported explicitly by `wait --out` or `add --wait --out`. Existing files are never overwritten; outputs use unique filenames. Output directories must already exist. No image history survives restart.
 - Job IDs are per daemon session. `status` reports `session_id` and `headless_protocol: 1`; clients may pass `--session SESSION_ID` immediately after `status`, `add`, `wait`, or `cancel` to reject stale jobs after a restart. `silicontrol help headless` reports local CLI capability without contacting the server or launching the app. No automatic reconnect/retry across daemon restarts.
-- The `status`, `add`, `wait`, `cancel` fields deliberately follow the existing CLI. Krita Bridge v0.6.0 adds an independent headless connection setting and requires this version's session-aware protocol. Keep the normal GUI CLI path unchanged; actual Krita validation remains a user-side gate.
+- The `status`, `add`, `wait`, `cancel` fields deliberately follow the existing CLI. Krita Bridge v0.6.0 and later use the session-aware protocol; v0.6.1 uses lifecycle_protocol: 1 for managed service commands. Keep the normal GUI CLI path unchanged; actual Krita validation remains a user-side gate.
 - Model/license management is performed separately in the existing app. Unsupported flags and commands fail rather than silently falling back to the GUI.
 - Larger/adaptive resolutions, LoRA support, full CLI parity, queue/reconnect/cleanup hardening and native mask integration are later milestones.
 - A same-account local client is trusted to read an image and export to an existing directory. The private socket requires same-user peers and is inaccessible to other users. No TCP port is opened.
@@ -93,3 +134,4 @@ python3 tools/headless-smoke.py "$BIN" --render --qwen
 ```
 
 With a server already running, the smoke tool refuses to start another. Start no separate server for this test; the script starts and stops its own. Actual Core AI performance and image quality are Mac-side validation gates.
+

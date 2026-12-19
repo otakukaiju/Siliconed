@@ -19,6 +19,9 @@ import Measurement
 import SilicontrolHelp
 
 let environment = ProcessInfo.processInfo.environment
+let invocation = URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent
+let serviceAlias = ["siliconed-start": "start", "siliconed-stop": "stop", "siliconed-status": "status"][invocation]
+let argv = (serviceAlias.map { ["server", $0] } ?? []) + Array(CommandLine.arguments.dropFirst())
 
 /// The app's space: `SILICONED_ROOT`, else its own in Application Support. The socket stays there
 /// when the library is moved to another disk (`Library.socket`, in `local`).
@@ -28,7 +31,7 @@ let library: String = {
     return support.appendingPathComponent("Siliconed").path
 }()
 // An explicitly selected server never falls back to launching the GUI.
-let headlessSocket = environment["SILICONED_HEADLESS_SOCKET"]
+let headlessSocket = argv.first == "server" ? ServiceManager.socket : environment["SILICONED_HEADLESS_SOCKET"]
 let socketPath = headlessSocket ?? (library + "/silicontrol.sock")
 
 func printJSON(_ object: [String: Any]) {
@@ -58,9 +61,14 @@ func send(_ argv: [String], echo: Bool = true) -> [String: Any]? {
 }
 
 /// `send`, plus the pid of the app that answered (`measure` samples that process) and a hook on each line.
-func exchange(_ argv: [String], echo: Bool, onLine: (([String: Any]) -> Void)? = nil) -> (last: [String: Any]?, peer: pid_t?)? {
+func exchange(_ argv: [String], echo: Bool, timeout: Int? = nil, onLine: (([String: Any]) -> Void)? = nil) -> (last: [String: Any]?, peer: pid_t?)? {
     guard let fd = connect() else { return nil }
     defer { close(fd) }
+    if let timeout {
+        var tv = timeval(tv_sec: timeout, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
     let peer = Probes.peerPid(of: fd)
     var request = (try? JSONSerialization.data(withJSONObject: ["argv": argv, "cwd": FileManager.default.currentDirectoryPath])) ?? Data()
     request.append(0x0A)
@@ -112,7 +120,7 @@ func ensureRunning() -> Bool {
     if let fd = connect() { close(fd); return true }
     if headlessSocket != nil {
         fail("server_not_running", "siliconed-server does not answer on \(socketPath)",
-             hint: "Start siliconed-server in a terminal; headless mode never launches Siliconed.app.")
+             hint: "Run silicontrol server start or start the foreground server; headless mode never launches Siliconed.app.")
     }
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -139,12 +147,35 @@ func ensureRunning() -> Bool {
              + "otherwise the Siliconed.app installed may predate the remote control")
 }
 
-let argv = Array(CommandLine.arguments.dropFirst())
 // A local capability probe for clients selecting the headless backend. Even an older CLI
 // answers unknown "help" topics without connecting to or launching the GUI.
 if argv == ["help", "headless"] {
-    printJSON(["ok": true, "backend": "siliconed-server", "headless_protocol": 1])
+    printJSON(["ok": true, "backend": "siliconed-server", "headless_protocol": 1, "lifecycle_protocol": 1])
     exit(0)
+}
+if argv.first == "server" {
+    if argv == ["server", "help"] {
+        print("silicontrol server start [--idle-seconds N] | stop | status (local launchd service; default 300 seconds, 0 disables)")
+        exit(0)
+    }
+    do {
+        guard let executable = Bundle.main.executableURL else {
+            fail("service_setup", "Cannot identify silicontrol executable.", exit: 1)
+        }
+        let row = try ServiceManager.command(Array(argv.dropFirst()), executable: executable,
+            request: { exchange($0, echo: false, timeout: 3)?.last },
+            isConnected: {
+                guard let fd = connect() else { return false }
+                close(fd)
+                return true
+            })
+        printJSON(row)
+        exit(row["ok"] as? Bool == true ? 0 : 1)
+    } catch let error as ServiceManager.Failure {
+        fail(error.code, error.description, exit: error.code == "usage" ? 2 : 1)
+    } catch {
+        fail("service_setup", String(describing: error), exit: 1)
+    }
 }
 if let answer = RemoteControlHelp.answer(argv) {
     // Printed as `send` prints the app's answer: a page raw, a refusal as its JSON line.
@@ -196,3 +227,4 @@ guard let last = send(argv) else {
     fail("app_not_running", "the app closed the connection without an answer (\(socketPath))")
 }
 if last["ok"] as? Bool != true { exit(last["error"] as? String == "usage" ? 2 : 1) }
+

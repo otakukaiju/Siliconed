@@ -32,9 +32,10 @@ actor HeadlessService {
     private var lastActivity = ContinuousClock().now
     private var shuttingDown = false
     private var resultReplies = 0
+    private var resettingCache = false
 
     // Foreground mode keeps its original behavior; the managed server defaults to 5 minutes.
-    private var canStop: Bool { active == nil && waiters == 0 && resultReplies == 0 }
+    private var canStop: Bool { active == nil && waiters == 0 && resultReplies == 0 && !resettingCache }
 
     private func touch() { lastActivity = clock.now }
 
@@ -91,6 +92,8 @@ actor HeadlessService {
         var fraction = 0.0
         var remaining: Double?
         var cancelRequested = false
+        var recoveryAttempts = 0
+        var recovery: String?
         var outcome: String?
         var failure: String?
 
@@ -130,6 +133,8 @@ actor HeadlessService {
             row["remaining_s"] = remaining as Any? ?? NSNull()
             row["compiling"] = compiling
             row["cancel_requested"] = cancelRequested
+            row["recovery_attempts"] = recoveryAttempts
+            row["recovery"] = recovery as Any? ?? NSNull()
             return row
         }
     }
@@ -158,6 +163,21 @@ actor HeadlessService {
                 idleSeconds = seconds
                 touch()
                 finish(connection, status())
+            case "reset-cache":
+                guard args.isEmpty else { throw HeadlessFailure("usage", "reset-cache takes no arguments.") }
+                guard canStop else { throw HeadlessFailure("busy", "Wait for the current render or result collection before resetting the cache.") }
+                resettingCache = true
+                touch()
+                defer { resettingCache = false; touch() }
+                do {
+                    try await resetCompilationCache()
+                } catch {
+                    throw HeadlessFailure("cache_reset", String(describing: error))
+                }
+                resettingCache = false
+                var row = status()
+                row["cache_reset_pending"] = true
+                finish(connection, row)
             case "shutdown":
                 guard args.isEmpty else { throw HeadlessFailure("usage", "shutdown takes no arguments.") }
                 guard canStop else { throw HeadlessFailure("busy", "Server is rendering or collecting results. Cancel/wait first.") }
@@ -202,8 +222,9 @@ actor HeadlessService {
 
     private func status() -> [String: Any] {
         let preparing = active == nil ? nil : preparation.get()
-        return ["ok": true, "backend": "siliconed-server", "server_version": "0.3.0", "session_id": sessionID, "headless_protocol": 1,
-         "lifecycle_protocol": 1, "managed": managed, "idle_seconds": idleSeconds,
+        return ["ok": true, "backend": "siliconed-server", "server_version": "0.3.1", "session_id": sessionID, "headless_protocol": 1,
+         "lifecycle_protocol": 1, "cache_recovery_protocol": 1, "managed": managed, "idle_seconds": idleSeconds,
+         "cache_reset_in_progress": resettingCache,
          "state": shuttingDown ? "stopping" : (canStop ? "running" : "busy"),
          "can_stop": canStop && !shuttingDown,
          "library": library.root.path, "worker_pid": worker.pid as Any? ?? NSNull(),
@@ -212,7 +233,7 @@ actor HeadlessService {
          "last_job": completed.last.map { job -> [String: Any] in
              ["job": job.id, "model": job.model, "outcome": job.outcome as Any? ?? NSNull(),
               "images": job.outputs.map(\.id), "stage": job.stage as Any? ?? NSNull(),
-              "message": job.failure as Any? ?? NSNull()]
+              "message": job.failure as Any? ?? NSNull(), "recovery_attempts": job.recoveryAttempts]
          } as Any? ?? NSNull(),
          "queue": [String](), "waiting_for_license": [String](),
          "queue_remaining_s": 0, "remaining_complete": active == nil,
@@ -264,7 +285,7 @@ actor HeadlessService {
     }
 
     private func submit(_ spec: HeadlessOrder, cwd: String) throws -> Job {
-        guard active == nil else { throw HeadlessFailure("busy", "One active native batch at a time; wait for it to finish.") }
+        guard active == nil, !resettingCache else { throw HeadlessFailure("busy", "Wait for the active batch or cache reset to finish.") }
         try library.checkReachable()
         guard let card = ModelCard.withID(spec.order.model) else { throw HeadlessFailure("model", "Model card missing.") }
         try Preflight.check(card: card, width: spec.width, height: spec.height, licenseAccepted: library.isLicenseAccepted(card))
@@ -300,14 +321,23 @@ actor HeadlessService {
         // Register synchronously before publishing the ID, so a concurrent cancel can find the worker call.
         let events = worker.render(request, cells: cells, model: card.id, library: library)
         let id = job.id
-        Task { await consume(id, events: events) }
+        Task { await consume(id, events: events, request: request, cells: cells) }
         return job
     }
 
-    private func consume(_ id: String, events: AsyncThrowingStream<Engine.Event, Error>) async {
+    private func resetCompilationCache() async throws {
+        try await worker.retireStandaloneWorker()
+        try StandaloneCache.invalidate()
+        preparation.set(nil)
+        FileHandle.standardError.write(Data("siliconed-server: standalone compilation identity invalidated; next worker will reset its caches\n".utf8))
+    }
+
+    private func consume(_ id: String, events: AsyncThrowingStream<Engine.Event, Error>,
+                         request: Request, cells: [Request.Cell]) async {
         var progress = Engine.Progress()
         var outcome = "done"
         var message: String?
+        var producedImage = false
         do {
             for try await event in events {
                 guard active?.id == id else { break }
@@ -324,6 +354,7 @@ actor HeadlessService {
                     active?.step = index
                     active?.total = total
                 case .image(_, let render):
+                    producedImage = true
                     nextImage += 1
                     do {
                         let result = Output(id: "i\(nextImage)", png: try render.image.png(metadata: render.metadata),
@@ -351,11 +382,50 @@ actor HeadlessService {
             } else {
                 outcome = "error"
                 message = String(describing: error)
+                if let job = active, job.id == id,
+                   EngineWorker.shouldRecoverStandaloneCache(after: error, attempts: job.recoveryAttempts,
+                       producedImage: producedImage || !job.outputs.isEmpty, cancelled: job.cancelRequested) {
+                    // The original call ended before emitting an image. Keep the job ID, original request
+                    // (including decoded references, seeds and strength), and admission slot across the retry.
+                    active?.recoveryAttempts = 1
+                    active?.recovery = "resetting"
+                    active?.fraction = 0
+                    active?.remaining = nil
+                    FileHandle.standardError.write(Data("siliconed-server: \(id) Core AI nilError; recovering standalone cache once\n".utf8))
+                    do {
+                        try await resetCompilationCache()
+                        if active?.cancelRequested == true {
+                            outcome = "stopped"
+                            message = nil
+                        } else {
+                            active?.recovery = "retrying"
+                            active?.stage = nil
+                            active?.step = 0
+                            active?.total = 0
+                            active?.batchImage = 1
+                            let retry = worker.render(request, cells: cells, model: job.model, library: library)
+                            await consume(id, events: retry, request: request, cells: cells)
+                            return
+                        }
+                    } catch {
+                        if active?.cancelRequested == true {
+                            outcome = "stopped"
+                            message = nil
+                        } else {
+                            message = "\(message ?? "Core AI nilError"); automatic cache recovery failed: \(error)"
+                        }
+                    }
+                } else if active?.recoveryAttempts == 1 {
+                    message = "After one automatic cache recovery attempt: \(message ?? "render failed")"
+                }
             }
         }
         guard var job = active, job.id == id else { return }
         job.outcome = outcome
         job.failure = message
+        if job.recoveryAttempts > 0 {
+            FileHandle.standardError.write(Data("siliconed-server: \(id) recovery outcome: \(outcome)\n".utf8))
+        }
         if let message {
             FileHandle.standardError.write(Data("siliconed-server: \(job.id) failed at \(job.stage ?? "preparation/admission"): \(message)\n".utf8))
         }
@@ -372,11 +442,13 @@ actor HeadlessService {
             return ["ok": true, "stopped": NSNull(), "removed": [String](), "already_finished": [id]]
         }
         guard active?.id == id else { throw HeadlessFailure("unknown_job", "No job \(id) in this server session.") }
-        if active?.cancelRequested == true || worker.requestSingleRenderStop() {
+        if active?.cancelRequested == true || active?.recovery == "resetting" || worker.requestSingleRenderStop() {
             active?.cancelRequested = true
             return ["ok": true, "stopped": id, "removed": [String](), "already_finished": [String]()]
         }
-        // Worker has already sent its terminal event, which the actor is still consuming.
+        // The terminal event may be an error still awaiting consumption. Suppress a retry
+        // if a user cancelled in that window; completed images are still returned unchanged.
+        active?.cancelRequested = true
         return ["ok": true, "stopped": NSNull(), "removed": [String](), "already_finished": [id]]
     }
 
@@ -412,7 +484,8 @@ actor HeadlessService {
             connection.send(Response.rowLine(row))
         }
         let outcome = exportFailure == nil ? (job.outcome ?? "error") : "error"
-        var verdict: [String: Any] = ["job": id, "images": ids, "outcome": outcome]
+        var verdict: [String: Any] = ["job": id, "images": ids, "outcome": outcome,
+                                      "recovery_attempts": job.recoveryAttempts]
         if let message = exportFailure ?? job.failure { verdict["message"] = message }
         var response: [String: Any] = ["ok": outcome == "done", "jobs": [verdict]]
         if outcome != "done" { response["error"] = "render" }
@@ -434,4 +507,3 @@ actor HeadlessService {
         connection.shutDown()
     }
 }
-

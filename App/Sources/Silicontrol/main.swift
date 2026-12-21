@@ -20,7 +20,7 @@ import SilicontrolHelp
 
 let environment = ProcessInfo.processInfo.environment
 let invocation = URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent
-let serviceAlias = ["siliconed-start": "start", "siliconed-stop": "stop", "siliconed-status": "status"][invocation]
+let serviceAlias = ["siliconed-start": "start", "siliconed-stop": "stop", "siliconed-status": "status", "siliconed-reset-cache": "reset-cache"][invocation]
 let argv = (serviceAlias.map { ["server", $0] } ?? []) + Array(CommandLine.arguments.dropFirst())
 
 /// The app's space: `SILICONED_ROOT`, else its own in Application Support. The socket stays there
@@ -150,12 +150,12 @@ func ensureRunning() -> Bool {
 // A local capability probe for clients selecting the headless backend. Even an older CLI
 // answers unknown "help" topics without connecting to or launching the GUI.
 if argv == ["help", "headless"] {
-    printJSON(["ok": true, "backend": "siliconed-server", "headless_protocol": 1, "lifecycle_protocol": 1])
+    printJSON(["ok": true, "backend": "siliconed-server", "headless_protocol": 1, "lifecycle_protocol": 1, "cache_recovery_protocol": 1])
     exit(0)
 }
 if argv.first == "server" {
     if argv == ["server", "help"] {
-        print("silicontrol server start [--idle-seconds N] | stop | status (local launchd service; default 300 seconds, 0 disables)")
+        print("silicontrol server start [--idle-seconds N] | stop | status | reset-cache (local launchd service; default 300 seconds, 0 disables)")
         exit(0)
     }
     do {
@@ -163,7 +163,7 @@ if argv.first == "server" {
             fail("service_setup", "Cannot identify silicontrol executable.", exit: 1)
         }
         let row = try ServiceManager.command(Array(argv.dropFirst()), executable: executable,
-            request: { exchange($0, echo: false, timeout: 3)?.last },
+            request: { exchange($0, echo: false, timeout: $0.first == "reset-cache" ? 20 : 3)?.last },
             isConnected: {
                 guard let fd = connect() else { return false }
                 close(fd)
@@ -227,4 +227,3 @@ guard let last = send(argv) else {
     fail("app_not_running", "the app closed the connection without an answer (\(socketPath))")
 }
 if last["ok"] as? Bool != true { exit(last["error"] as? String == "usage" ? 2 : 1) }
-

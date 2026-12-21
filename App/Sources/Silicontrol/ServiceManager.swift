@@ -1,6 +1,7 @@
 // A local login-session launchd job, registered only on demand. No Login Item, KeepAlive or TCP listener.
 import Darwin
 import Foundation
+import Measurement
 
 enum ServiceManager {
     static let label = "com.otakukaiju.siliconed.local-server"
@@ -44,6 +45,25 @@ enum ServiceManager {
             throw Failure("busy", "Another server start/stop is in progress; retry.")
         }
         return fd
+    }
+
+    /// Reset while stopped without launching a daemon. Hold its own lock as well as the
+    /// management lock so even a concurrent foreground start cannot race marker invalidation.
+    static func invalidateOfflineCache() throws {
+        let fd = Darwin.open(runtime.appendingPathComponent("server.lock").path,
+                             O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Failure("service_setup", "Cannot open server lock.") }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(), info.st_mode & 0o077 == 0 else {
+            throw Failure("service_setup", "Unsafe server lock.")
+        }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            throw Failure("busy", "Server is starting or stopping; retry when idle.")
+        }
+        do { try StandaloneCache.invalidate() }
+        catch { throw Failure("cache_reset", "Cannot invalidate the standalone cache: \(error)") }
     }
 
     static func launchctl(_ arguments: [String]) throws -> (Int32, String) {
@@ -107,13 +127,13 @@ enum ServiceManager {
 
     static func stopped() -> [String: Any] {
         ["ok": true, "backend": "siliconed-server", "lifecycle_protocol": 1,
-         "state": "stopped", "managed": false, "log": log.path]
+         "state": "stopped", "managed": false, "log": log.path, "cache_recovery_protocol": 1]
     }
 
     // request uses the fixed private socket, never the app socket. nil means no valid response.
     static func command(_ args: [String], executable: URL,
                         request: ([String]) -> [String: Any]?, isConnected: () -> Bool) throws -> [String: Any] {
-        guard let action = args.first else { throw Failure("usage", "Use server start, stop or status.") }
+        guard let action = args.first else { throw Failure("usage", "Use server start, stop, status or reset-cache.") }
         let rest = Array(args.dropFirst())
         func current() throws -> [String: Any]? {
             guard let row = request(["status"]) else {
@@ -143,11 +163,29 @@ enum ServiceManager {
                 }
                 idle = value
             }
-        } else if action != "stop" || !rest.isEmpty {
-            throw Failure("usage", "Use server start [--idle-seconds N], stop or status.")
+        } else if !["stop", "reset-cache"].contains(action) || !rest.isEmpty {
+            throw Failure("usage", "Use server start [--idle-seconds N], stop, status or reset-cache.")
         }
         let lock = try managementLock()
         defer { close(lock) }
+        if action == "reset-cache" {
+            if let row = try current() {
+                guard row["cache_recovery_protocol"] as? Int == 1 else {
+                    throw Failure("service_protocol", "Stop and update siliconed-server to v0.3.1 first.")
+                }
+                guard row["can_stop"] as? Bool == true, let session = row["session_id"] as? String else {
+                    throw Failure("busy", "Wait for the active render or result collection before resetting the cache.")
+                }
+                guard let reply = request(["reset-cache", "--session", session]) else {
+                    throw Failure("service_unresponsive", "Cache reset not acknowledged. Check server status and log.")
+                }
+                return withLog(reply)
+            }
+            try invalidateOfflineCache()
+            var row = stopped()
+            row["cache_reset_pending"] = true
+            return row
+        }
         if action == "stop" {
             guard let row = try current() else { return stopped() }
             guard row["can_stop"] as? Bool == true, let session = row["session_id"] as? String else {

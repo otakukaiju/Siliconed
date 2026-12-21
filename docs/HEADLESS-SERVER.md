@@ -1,6 +1,6 @@
-# Standalone inference server — Option C, milestone 0.3.0
+# Standalone inference server — Option C, milestone 0.3.1
 
-Experimental branch: `feature/standalone-inference-server`. This experimental server supports managed on-demand lifecycle and the validated Z-Image/Qwen inference protocol; native lifecycle acceptance remains pending. The GUI and its normal CLI behavior are unchanged unless a client explicitly opts into the headless socket.
+Experimental branch: `feature/standalone-inference-server`. This experimental server supports managed on-demand lifecycle and the validated Z-Image/Qwen inference protocol; native lifecycle accepted on the M1 Pro; v0.3.1 native cache recovery acceptance remains pending. The GUI and its normal CLI behavior are unchanged unless a client explicitly opts into the headless socket.
 
 ## Architecture
 
@@ -56,6 +56,37 @@ During a longer generation, use another terminal with the same environment and r
 The headless worker now has its own process name (`silicore-server`) and generated assets in `~/Library/Caches/Siliconed-server/functions`. The original `silicore-worker` is intentionally not used by this server: different binaries under the same process name can collide in Core AI’s specialization cache and report `nilError`. A new standalone worker Mach-O UUID invalidates only its own generated assets and process-specific specializations using the upstream cache helpers; the GUI cache and model weights remain untouched. The first run may compile Core AI programs. To compare GPU only, stop the server and start it with `--gpu-only`. The default is GPU + Neural Engine. You may optionally set `SILICONED_MEMORY_BUDGET_GB=22` before starting it; the app's existing range is enforced. Do not simultaneously run ComfyUI or the GUI-backed Siliconed engine for this initial benchmark.
 
 If a client is explicitly pointed at the headless socket and it is absent, the client returns `server_not_running`; it never opens Siliconed.app. Unset `SILICONED_HEADLESS_SOCKET` to restore normal GUI behavior. Do not set `SILICONED_ROOT` to the runtime socket folder: it names the original model library's local folder, not the socket.
+
+## Core AI compilation cache recovery (v0.3.1)
+
+On Dec 20, 2026, both the GUI and standalone Qwen paths showed `_GenericObjCError: nilError` during denoising. Resetting their separate Core AI caches restored each path. The cause of the stale cache itself was not established.
+
+The server now handles that exact typed internal failure once per job, only before any image was emitted and if no cancellation was requested. It retires the old idle worker, waits for its exit/read cleanup, invalidates **only** `~/Library/Caches/Siliconed-server/compiled-for`, and uses the existing worker startup path to retire standalone generated assets and specializations. The retried request retains the original job ID, seeds, prompt, strength and decoded inputs. No retry for generic failures, memory/disk/license errors, cancellations, or partially completed batches. If the retry fails, return its error normally; do not loop. The running row exposes `recovery: "resetting" | "retrying"` and `recovery_attempts`; terminal job metadata includes the count. The active slot stays reserved, status remains responsive, stop/idle shutdown is blocked and cancel during reset prevents a retry.
+
+Manual reset works while stopped or while an idle server is running, without starting a stopped server or changing the current session:
+
+```sh
+"$SC" server reset-cache
+# Optional PATH alias, using the newly built CLI:
+ln -s "$SC" "$HOME/.local/bin/siliconed-reset-cache"
+siliconed-reset-cache
+```
+
+A successful response includes `cache_reset_pending: true`: marker invalidation is immediate, actual erasure/recompilation occurs at the next worker launch. Busy reset is refused; the offline path takes the daemon's exclusive lock. The paths for the app's Option A cache and model store are not targets. No global Core AI cache deletion or model download. Recompilation may take longer than usual.
+
+Krita Bridge v0.6.2 displays recovery progress and adds an idle-only **Reset Compilation Cache…** control. It verifies `cache_recovery_protocol: 1` before sending reset. Existing lifecycle/headless protocols remain version 1, so earlier clients still render; use the new CLI and server for reset.
+
+After building all three products, quit Option A and stop the server, then run the optional Mac-side smoke test (no Python oracle):
+
+```sh
+python3 tools/headless-cache-smoke.py "$BIN"
+# Optional: check busy refusal and actual Qwen recompilation with the licensed installed model:
+python3 tools/headless-cache-smoke.py "$BIN" --render
+# Pure Swift tests, no model/oracle:
+swift test --filter StandaloneCacheRecoveryTests
+```
+
+The smoke test checks explicit reset, isolation of the GUI marker, and the optional native render path. It does not deliberately corrupt a real Core AI cache; automatic recovery on a genuine failure still needs native verification. Keep the GUI closed during these tests.
 
 ## Managed background service (v0.3.0)
 
@@ -134,4 +165,3 @@ python3 tools/headless-smoke.py "$BIN" --render --qwen
 ```
 
 With a server already running, the smoke tool refuses to start another. Start no separate server for this test; the script starts and stops its own. Actual Core AI performance and image quality are Mac-side validation gates.
-

@@ -23,10 +23,36 @@ extension EngineWorker {
         Darwin.kill(pid, SIGKILL)
     }
 
+    /// Retire a dedicated idle standalone worker before invalidating its compilation identity.
+    /// Wait for the actual process death and its reading-thread cleanup; a new worker must not
+    /// race the old one or its late death callback. Never use this on the GUI worker.
+    package func retireStandaloneWorker() async throws {
+        let retiring = try lock.withLock { () throws -> Live? in
+            guard program?.resolvingSymlinksInPath().lastPathComponent == "silicore-server",
+                  calls.isEmpty else {
+                throw EngineError.internalFailure(component: "cache recovery", detail: "standalone worker is not idle")
+            }
+            guard let live else { return nil }
+            live.retiring = true
+            live.close()
+            return live
+        }
+        guard let retiring else { return }
+        for _ in 0..<100 {
+            if lock.withLock({ live !== retiring }) { return }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        // Fail closed. The old worker cannot accept more calls while its exit is unresolved.
+        throw EngineError.internalFailure(component: "cache recovery", detail: "standalone worker did not exit; stop the server and retry")
+    }
+
     /// The worker running, or a new one. The lock is held.
     func launched() throws -> Live {
         let budget = MemoryBudget.budget
         if let live {
+            guard !live.retiring else {
+                throw EngineError.engineStopped(budget: nil, detail: "standalone worker is retiring")
+            }
             // Another B, and no call in hand but this one: the worker ends (its input closed), another starts under it.
             if live.budget == budget || calls.count > 1 { return live }
             live.close()
@@ -212,6 +238,8 @@ extension EngineWorker {
         let budget: Int
         /// What reads its silence (`listen`), from its launch to its end.
         var watch: DispatchSourceTimer?
+        /// Accessed only with the enclosing EngineWorker lock held.
+        var retiring = false
         private let lock = NSLock()
         /// The last of what it wrote on its standard error.
         private var said = Data()

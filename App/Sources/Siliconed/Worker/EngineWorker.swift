@@ -200,6 +200,16 @@ package final class EngineWorker: @unchecked Sendable {
         return true
     }
 
+    /// Match only the observed Core AI Objective-C failure. Other errors (memory, disk, cancellation,
+    /// protocol, missing weights, etc.) must not cause compilation-cache deletion or replay.
+    package static func shouldRecoverStandaloneCache(after error: any Error, attempts: Int,
+                                                      producedImage: Bool, cancelled: Bool) -> Bool {
+        guard attempts == 0, !producedImage, !cancelled,
+              let engine = error as? EngineError,
+              case let .internalFailure(component, detail) = engine else { return false }
+        return component == "_GenericObjCError" && detail == "nilError"
+    }
+
     /// Ends the worker: its standard input closed, it exits. The app's last gesture.
     package func stop() {
         lock.withLock {

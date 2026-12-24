@@ -20,22 +20,52 @@ import Synchronization
 ///   told as a preparation, outside the render's seconds. The background preparation is a head start, not what the first render rests on (04/12/2026:
 ///   two full passes measured first renders that compiled, a model's version brought while the app was quit never prepared).
 package enum WorkerServer {
-    package static func run() -> Never {
+    package static func run(standalone: Bool = false) -> Never {
         _ = MemoryBudget.machineCeiling()
-        let server = Server(out: WorkerPipe(fd: STDOUT_FILENO))
+        let functions = standalone ? standaloneFunctions() : CoreAI.functions
+        let server = Server(out: WorkerPipe(fd: STDOUT_FILENO), functions: functions, standalone: standalone)
         // Its version before anything else (`WorkerHello`): an app of another build refuses it on that alone.
         server.out.send(WorkerHello())
         server.enqueue {
-            CoreAI.place(.processWide)
+            CoreAI.place(.processWide, functions: functions)
             await CoreAI.witness()
         }
         Thread.detachNewThread { server.read(STDIN_FILENO) }
         dispatchMain()
     }
+
+    /// Core AI keys specializations by process name. Different Mach-O builds under the GUI worker's name
+    /// can produce nilError (see CoreAI.thisApp). Never clear the GUI's assets or specializations here.
+    private static func standaloneFunctions() -> URL {
+        let name = "silicore-server"
+        let folder = Functions.caches.appendingPathComponent("Siliconed-server/functions", isDirectory: true)
+        guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath(),
+              executable.lastPathComponent == name, let uuid = CoreAI.binaryUUID(executable) else {
+            FileHandle.standardError.write(Data("silicore-server: missing standalone worker identity\n".utf8))
+            exit(66)
+        }
+        if CoreAI.due(installed: uuid, folder: folder) {
+            _ = Functions.erase(folder)
+            _ = Functions.eraseSpecializations(of: [name])
+            guard Functions.specializations(of: name).allSatisfy({ !FileManager.default.fileExists(atPath: $0.path) }) else {
+                FileHandle.standardError.write(Data("silicore-server: cannot retire its own obsolete specializations\n".utf8))
+                exit(66)
+            }
+            CoreAI.markCompiled(for: uuid, folder: folder)
+            guard !CoreAI.due(installed: uuid, folder: folder) else {
+                FileHandle.standardError.write(Data("silicore-server: cannot record its own compilation identity\n".utf8))
+                exit(66)
+            }
+            FileHandle.standardError.write(Data("silicore-server: isolated Core AI compilation cache initialized for this build\n".utf8))
+        }
+        return folder
+    }
 }
 
 private final class Server: @unchecked Sendable {
     let out: WorkerPipe
+    private let functions: URL
+    private let standalone: Bool
     /// **The calls, run one after the other by one task**, in the order they came: a render waits for the writer's run
     /// before it. The first is Core AI's first call (`CoreAI.witness`): every call's stages after it.
     private let work = SerialJobs()
@@ -61,7 +91,9 @@ private final class Server: @unchecked Sendable {
         }
     }
 
-    init(out: WorkerPipe) { self.out = out }
+    init(out: WorkerPipe, functions: URL, standalone: Bool) {
+        self.out = out; self.functions = functions; self.standalone = standalone
+    }
 
     func enqueue(_ call: @escaping @Sendable () async -> Void) { work.add(call) }
 
@@ -114,7 +146,10 @@ private final class Server: @unchecked Sendable {
             enqueue {
                 // What was prepared is gone with the compilations: every key is to prepare again.
                 self.lock.withLock { self.preparations.erase() }
-                self.out.send(WorkerReply.erased(id: id, bytes: CoreAI.erase()))
+                let bytes = self.standalone
+                    ? Functions.erase(self.functions) + Functions.eraseSpecializations(of: ["silicore-server"])
+                    : CoreAI.erase()
+                self.out.send(WorkerReply.erased(id: id, bytes: bytes))
                 self.ended(id, nil)
             }
         case .cancel(let id):
@@ -135,7 +170,7 @@ private final class Server: @unchecked Sendable {
         var keys: [PreparationQueue<Preparation>.Planned] = [], failure: WorkerFailure?
         for order in orders {
             CoreAI.neuralEngine = order.neuralEngine
-            CoreAI.place(order.library.library)
+            CoreAI.place(order.library.library, functions: functions)
             do {
                 let request = try order.request(blobs)
                 let model = try Model.named(order.model, in: order.library.library)
@@ -225,7 +260,7 @@ private final class Server: @unchecked Sendable {
 
     private func rendering(_ id: UInt32, _ order: RenderOrder, _ blobs: [UInt32: Data], _ call: Call) async {
         CoreAI.neuralEngine = order.neuralEngine
-        CoreAI.place(order.library.library)
+        CoreAI.place(order.library.library, functions: functions)
         RenderLoop.keeping = order.keeping.map { URL(fileURLWithPath: $0) }
         // The render's stages record their trace under the app's switch, and only theirs.
         Stages.tracing = order.trace
@@ -277,7 +312,7 @@ private final class Server: @unchecked Sendable {
         CoreAI.neuralEngine = order.neuralEngine
         do {
             try call.token.check()
-            CoreAI.place(order.library.library)
+            CoreAI.place(order.library.library, functions: functions)
             guard let writer = PromptWriter(library: order.library.library) else { throw PromptWriter.Failure.notInstalled }
             let request: PromptWriter.Request
             switch order.input {

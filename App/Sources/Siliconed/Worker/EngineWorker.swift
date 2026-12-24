@@ -184,6 +184,32 @@ package final class EngineWorker: @unchecked Sendable {
         sending.async { [self] in send(id, .erase(id: id), blobs: []) }
     }
 
+    /// Ask a dedicated single-render worker to stop, retaining its event stream until the worker sends its terminal reply.
+    /// Unlike stream termination, this does not abandon the consumer or release the server\'s active-job slot prematurely.
+    package func requestSingleRenderStop() -> Bool {
+        let id = lock.withLock { () -> UInt32? in
+            guard calls.count == 1, let id = calls.keys.first, calls[id]?.abandoned == false else { return nil }
+            calls[id]?.stopRequested = true
+            return id
+        }
+        guard let id else { return false }
+        sending.async { [self] in
+            guard let pipe = lock.withLock({ calls[id] != nil ? live?.pipe : nil }) else { return }
+            pipe.send(WorkerCall.cancel(id: id))
+        }
+        return true
+    }
+
+    /// Match only the observed Core AI Objective-C failure. Other errors (memory, disk, cancellation,
+    /// protocol, missing weights, etc.) must not cause compilation-cache deletion or replay.
+    package static func shouldRecoverStandaloneCache(after error: any Error, attempts: Int,
+                                                      producedImage: Bool, cancelled: Bool) -> Bool {
+        guard attempts == 0, !producedImage, !cancelled,
+              let engine = error as? EngineError,
+              case let .internalFailure(component, detail) = engine else { return false }
+        return component == "_GenericObjCError" && detail == "nilError"
+    }
+
     /// Ends the worker: its standard input closed, it exits. The app's last gesture.
     package func stop() {
         lock.withLock {
@@ -198,6 +224,7 @@ package final class EngineWorker: @unchecked Sendable {
         let stopped: @Sendable (EngineError) -> Void
         /// Its consumer stopped listening: nothing more is handed, but the worker still computes it.
         var abandoned = false
+        var stopRequested = false
         /// The worker it was sent to: that one's end fails it, another's does not.
         var worker: ObjectIdentifier?
         /// A render's latents between its DiT and its decoder (`RenderLoop.keeping`), removed when the call ends.
@@ -208,7 +235,7 @@ package final class EngineWorker: @unchecked Sendable {
 
         /// Whether a worker that stopped with `error` hands it on: the fuse, past a DiT whose latents are kept, once.
         func handedOn(after error: EngineError) -> Bool {
-            guard case .engineStopped(_?, _) = error, !taken, !abandoned, again != nil, let kept else { return false }
+            guard case .engineStopped(_?, _) = error, !taken, !abandoned, !stopRequested, again != nil, let kept else { return false }
             return KeptLatents.read(kept).map { !$0.images.isEmpty } ?? false
         }
 
